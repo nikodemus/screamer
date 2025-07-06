@@ -32,8 +32,20 @@
   :licence "MIT"
   :description "Tests for Screamer"
   :author "Jeffrey Mark Siskind & David Allen McAllester"
-  :maintainer "Nikodemus Siivola <nikodemus@random-state.net>"
+  :maintainer "Swapneil Singh"
   :version "4.0.0"
-  :depends-on (:screamer :iterate :hu.dwim.stefil)
+  :depends-on (:screamer :alexandria :serapeum :iterate :hu.dwim.stefil)
   :components ((:file "primordial")
                (:file "tests")))
+
+
+(defsystem :screamer-tests/experimental
+  :serial t
+  :licence "MIT"
+  :description "Tests for Screamer experimental features"
+  :author "Swapneil Singh"
+  :maintainer "Swapneil Singh"
+  :version "0.0.1"
+  :depends-on (:screamer-tests
+               :screamer/experimental)
+  :components ((:file "tests-experimental")))

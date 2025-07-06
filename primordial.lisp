@@ -884,6 +884,42 @@
     (assert! (memberv x #(3 4 5)))
     (known? (andv (>=v x 3) (<=v x 5)))))
 
+(defun test71 ()
+  (equal
+   (let ((a (list 1 2 3))
+        (b (list 4 5 6))
+        (c (list 7 8 9)))
+    (all-values (screamer::mapcar-nondeterministic #'a-member-of (list a b c))))
+   '((1 4 7) (1 4 8) (1 4 9) (1 5 7) (1 5 8) (1 5 9) (1 6 7) (1 6 8) (1 6 9)
+     (2 4 7) (2 4 8) (2 4 9) (2 5 7) (2 5 8) (2 5 9) (2 6 7) (2 6 8) (2 6 9)
+     (3 4 7) (3 4 8) (3 4 9) (3 5 7) (3 5 8) (3 5 9) (3 6 7) (3 6 8) (3 6 9))))
+
+(defun test72 () ;; Values don't get mangled when iterating and returning lists
+  (known?
+   (equal
+    (all-values
+      (local
+        (iter:iterate (iter:for i from 1 to 2)
+          (let ((c (an-integer-between 1 2)))
+            (iter:collect (list i c))))))
+    '(((1 1) (2 1)) ((1 1) (2 2)) ((1 2) (2 1)) ((1 2) (2 2))))))
+
+(defun test73 () ;; =v accepts cross-number-type comparisons
+  (let ((max-leg 20))
+    (known?
+     (equal
+      (all-values
+        (let* ((a (an-integer-betweenv 1 max-leg))
+               (b (an-integer-betweenv 1 max-leg))
+               (c2 (+v (*v a a) (*v b b)))
+               (c (funcallv #'sqrt c2))
+               (cmod (funcallv #'mod c 1)))
+          (assert! (>=v b a))
+          (assert! (=v cmod 0))
+          (solution (list a b (funcallv #'floor c))
+                    (static-ordering #'linear-force))))
+      '((3 4 5) (5 12 13) (6 8 10) (8 15 17) (9 12 15) (12 16 20) (15 20 25))))))
+
 ;;; This is the classic Screamer test entry point.
 ;;; screamer-tests::prime-ordeal runs the same tests under Stefil.
 (defun prime-ordeal ()
@@ -954,6 +990,8 @@
   (unless (test68) (format t "~% Test 68 failed") (setf bug? t))
   (unless (test69) (format t "~% Test 69 failed") (setf bug? t))
   (unless (test70) (format t "~% Test 70 failed") (setf bug? t))
+  (unless (test71) (format t "~% Test 71 failed") (setf bug? t))
+  (unless (test72) (format t "~% Test 72 failed") (setf bug? t))
   (if bug? (error "Screamer has a bug")))
  t)
 

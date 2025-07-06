@@ -52,72 +52,484 @@ to DEFPACKAGE, and automatically injects two additional options:
 
 (define-screamer-package :screamer-user)
 
-(defmacro defstruct-compile-time (options &body items)
+;;; Needed because Allegro has some bogosity whereby
+;;; (MACRO-FUNCTION <m> <e>) returns NIL during compile time
+;;; when <m> is a macro being defined for the first time in
+;;; the file being compiled, and LW has similar issues at the
+;;; very least in its cross-reference information check.
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (defmacro defmacro-compile-time (function-name lambda-list &body body)
+    `(eval-when (:compile-toplevel :load-toplevel :execute)
+       (defmacro ,function-name ,lambda-list ,@body))))
+
+(defmacro-compile-time defstruct-compile-time (options &body items)
   `(eval-when (:compile-toplevel :load-toplevel :execute)
      (defstruct ,options ,@items)))
 
-(defmacro defvar-compile-time (name &optional initial-value documentation)
+(defmacro-compile-time defvar-compile-time (name &optional initial-value documentation)
   `(eval-when (:compile-toplevel :load-toplevel :execute)
-     (defvar ,name ,initial-value ,documentation)))
+     (defvar ,name ,initial-value ,@(when documentation (list documentation)))))
+(defmacro-compile-time defparameter-compile-time (name &optional initial-value documentation)
+  `(eval-when (:compile-toplevel :load-toplevel :execute)
+     (defparameter ,name ,initial-value ,@(when documentation (list documentation)))))
+(defmacro-compile-time defconst-compile-time (name &optional initial-value documentation)
+  `(eval-when (:compile-toplevel :load-toplevel :execute)
+     (serapeum:defconst ,name ,initial-value ,@(when documentation (list documentation)))))
 
-(defmacro defun-compile-time (function-name lambda-list &body body)
+(defmacro-compile-time defun-compile-time (function-name lambda-list &body body)
   `(eval-when (:compile-toplevel :load-toplevel :execute)
      (cl:defun ,function-name ,lambda-list ,@body)
      (eval-when (:compile-toplevel) (compile ',function-name))))
 
-;;; Needed because Allegro has some bogosity whereby (MACRO-FUNCTION <m> <e>)
-;;; returns NIL during compile time when <m> is a macro being defined for the
-;;; first time in the file being compiled.
-(defmacro defmacro-compile-time (function-name lambda-list &body body)
+(defmacro-compile-time define-condition-compile-time (name (&rest parent-types) (&rest slot-specs) &body options)
   `(eval-when (:compile-toplevel :load-toplevel :execute)
-     (defmacro ,function-name ,lambda-list ,@body)))
+     (define-condition ,name ,parent-types ,slot-specs ,@options)))
 
-(defparameter *screamer-version* (asdf:component-version (asdf:find-system :screamer))
+(defparameter-compile-time *screamer-version* (asdf:component-version (asdf:find-system :screamer))
   "The version of Screamer which is loaded.")
 
-(defvar-compile-time *dynamic-extent?*
-    ;; SBCL cannot stack-allocate LET-bound lambdas that screamer
-    ;; currently uses, so setting dynamic-extent to T will only
-    ;; generate compiler notes about it inability to do so.
-    #-sbcl t
-    #+sbcl nil
-    "Set to T to enable the dynamic extent optimization, NIL to
+(defparameter-compile-time *screamer-max-failures* nil
+  "The maximum number of failures Screamer will accept in a nondeterministic context
+before giving up.
+
+It is recommended that this remain globally NIL. To configure this behavior, set it
+via a `let' form around a particular invocation of FOR-EFFECTS or its derivative forms
+(e.g. ONE-VALUE, ALL-VALUES).
+
+If this is NIL (the default) Screamer will keep searching forever.
+If this is a positive integer, once that number of failures is reached any call to `fail'
+will exit the closest FOR-EFFECTS form and reset the failure counter.
+
+If there are multiple lexical definitions of `*screamer-max-failures*' within the same
+`for-effects' form, the count of failures will be maintained at the level of the `for-effects'
+form, but will not be incremented in dynamic contexts where `*screamer-max-failures*' is NIL.")
+(defvar-compile-time *screamer-failures* 0
+  "Tracks the number of failures for *screamer-max-failures*. Defaults to 0.
+This should only be modified by the `fail' function and `for-effects' macro.")
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (type (integer 0) *screamer-failures*)
+              (type (or null (integer 0)) *screamer-max-failures*)))
+
+(defvar-compile-time *dynamic-extent?* t
+  "DEPRECATED: Currently has no effect.
+
+Previously controlled the use of dynamic-extent declarations
+in `possibly-beta-reduce-funcall'.
+
+Prior description:
+Set to T to enable the dynamic extent optimization, NIL to
 disable it. Default is platform dependent.")
 
-(defvar *iscream?* nil
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (boolean *iscream?*)))
+(defvar-compile-time *iscream?* nil
   "T if Screamer is running under ILisp/GNUEmacs with iscream.el loaded.")
 
-(defvar *nondeterministic?* nil "This must be globally NIL.")
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (type (or null hash-table) *nondeterministic-context*)))
+(defvar-compile-time *nondeterministic-context* nil
+  "Context for nondeterministic execution.
+This must be globally NIL.
 
+In nondeterministic forms, this is set to an equal hash-table,
+which can be used to store other information about the
+nondeterministic execution.
+(see for instance `collect-trail')
+
+Nested nondeterministic forms share the same instance of this
+hash-table.")
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (boolean *screamer?*)))
 (defvar-compile-time *screamer?* nil
   "This must be NIL except when defining internal Screamer functions.")
 
-(defvar-compile-time *nondeterministic-context?* nil
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (boolean *compiling-nondeterministic-context?*)))
+(defvar-compile-time *compiling-nondeterministic-context?* nil
   "This must be globally NIL.")
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (boolean *local?*)))
 (defvar-compile-time *local?* nil "This must be globally NIL.")
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (list *block-tags*)))
 (defvar-compile-time *block-tags* '() "This must be globally NIL.")
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (list *tagbody-tags*)))
 (defvar-compile-time *tagbody-tags* '() "This must be globally NIL.")
 
-(defvar *trail* (make-array 4096 :adjustable t :fill-pointer 0) "The trail.")
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (vector *trail*)))
+(defvar-compile-time *trail* (make-array 4096 :adjustable t :fill-pointer 0) "The trail.")
 
+(defmacro-compile-time with-trail (size-form &rest body)
+  "Evaluates the BODY forms with *trail* set to a new array of the specified size. (*trail* is part of Screamer's backtracking mechanism.)
+SIZE-FORM is a positive integer or a form which evaluates to a positive integer, used as the size of the *trail* array."
+  (when (numberp size-form) (assert (and (integerp size-form) (>= size-form 0))))
+  `(let ((screamer::*trail* (make-array
+                             (or ,size-form 2048)
+                             :adjustable t
+                             :fill-pointer 0)))
+     ,@body))
+
+(defvar-compile-time *screamer-results* nil
+  "A global variable storing the results of the nearest enclosing `-VALUES' or `-VALUES-PROB' form.
+Can be used for finer-grained control of nondeterminism.")
+
+(defparameter-compile-time *possibility-consolidator* nil
+  "EXPERIMENTAL
+If non-nil, must be a function which compares 2 values, used for combining
+possibilities generated in ALL-VALUES and ALL-VALUES-PROB.
+
+This is meant as a simple convenience config, but doesn't play well with some
+other experimental features like `call/cc', so treating as experimental
+for now.")
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (type (single-float 0.0 1.0) *numeric-bounds-collapse-threshold*)))
+(defvar-compile-time *numeric-bounds-collapse-threshold* 0.0
+  "The threshold of closeness to consider 2 numbers equivalent.
+Use this to deal with floating-point errors, if necessary.
+
+This value must be a floating point number between 0 and 1.")
+
+(defvar-compile-time *maximum-discretization-range* 20
+  "Discretize integer variables whose range is not greater than this number.
+Discretize all integer variables if NIL. Must be an integer or NIL.
+
+For some `p-screamer' constructs that can produce an unbounded count of values,
+this variable is also used to determine how many values are run in parallel at
+a time.")
+
+;;; NOTE: Enable this to use CLOS instead of DEFSTRUCT for variables.
+#+(or)
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (pushnew :screamer-clos *features* :test #'eq))
+
+;;; TODO: Figure out how to track atoms that a variable
+;;; is dependent on, and its relationship to said atoms
+;;; (e.g. relative lower/upper bounds, etc)
+;;; This is necessary both for probabilistic reasoning by
+;;; weighted model counting, as well as for correct
+;;; lifted logical inference (e.g. in cases where the same
+;;; variable appears multiple times in an arithmetic
+;;; structure).
+;;; NOTE: How would this actually be /used/ to resolve
+;;; the second case? It seems that if grounding would
+;;; be a valid approach then it would already be done
+;;; via the noticer system...
+#-screamer-clos
+(defstruct-compile-time (variable (:print-function print-variable)
+                                  (:predicate variable?)
+                                  (:constructor make-variable-internal))
+  name
+  (noticers nil :type list)
+  (operation nil :type (or symbol null))
+  (dependencies nil :type list)
+  (type nil :type list)
+  (enumerated-domain t :type (or boolean list))
+  (enumerated-antidomain nil :type (or boolean list))
+  value
+  (possibly-integer? t :type boolean)
+  (possibly-noninteger-real? t :type boolean)
+  (possibly-nonreal-number? t :type boolean)
+  (possibly-boolean? t :type boolean)
+  (possibly-nonboolean-nonnumber? t :type boolean)
+  (lower-bound nil :type (or null number))
+  (upper-bound nil :type (or null number)))
+
+#+screamer-clos
+(defclass variable ()
+  ((name :accessor variable-name :initarg :name)
+   (noticers :accessor variable-noticers :initform nil)
+   (operation :accessor variable-operation :initform nil)
+   (dependencies :accessor variable-dependencies :initform nil)
+   (type :accessor variable-type :initform nil)
+   (enumerated-domain :accessor variable-enumerated-domain :initform t)
+   (enumerated-antidomain :accessor variable-enumerated-antidomain
+                          :initform nil)
+   (value :accessor variable-value)
+   (possibly-integer? :accessor variable-possibly-integer? :initform t)
+   (possibly-noninteger-real? :accessor variable-possibly-noninteger-real?
+                              :initform t)
+   (possibly-nonreal-number? :accessor variable-possibly-nonreal-number?
+                             :initform t)
+   (possibly-boolean? :accessor variable-possibly-boolean? :initform t)
+   (possibly-nonboolean-nonnumber?
+    :accessor variable-possibly-nonboolean-nonnumber?
+    :initform t)
+   (lower-bound :accessor variable-lower-bound :initform nil)
+   (upper-bound :accessor variable-upper-bound :initform nil)))
+
+;;; Helpers to interact with variable objects
+#+screamer-clos
+(defmethod print-object ((variable variable) stream)
+  (print-variable variable stream nil))
+
+#+screamer-clos
+(defun-compile-time variable? (thing) (typep thing 'variable))
+
+(defun-compile-time value-of (x)
+  "Returns X if X is not a variable. If X is a variable then VALUE-OF
+dereferences X and returns the dereferenced value. If X is bound then
+the value returned will not be a variable. If X is unbound then the
+value returned will be a variable which may be X itself or another
+variable which is shared with X."
+  (declare (optimize (speed 3) (space 3) (debug 0)))
+  (tagbody
+   loop
+     (when (or (not (variable? x))
+               #+screamer-clos (not (slot-boundp x 'value))
+               (eq x (setf x (variable-value x))))
+       (return-from value-of x))
+     (go loop)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline variable-enumerated-domain-type)))
+(defun-compile-time variable-enumerated-domain-type (var)
+  (declare (optimize (speed 3) (space 3) (debug 0)))
+  (when (and (variable? var)
+             ;; Has non-null enumerated domain
+             (variable-enumerated-domain var)
+             ;; Has an actual list of enumerated values
+             (listp (variable-enumerated-domain var)))
+    ;; Return an or type containing the different values
+    `(or ,@(mapcar (serapeum:op `(value ,_)) (variable-enumerated-domain var)))))
+
+(defun-compile-time noticer-member (val var)
+  (declare (function val) (variable var))
+  (iter:iter
+    (iter:for i in (variable-noticers var))
+    (when (typecase i (function (eq val i)))
+      (return t))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (type (integer 0) *name*)))
+(defvar-compile-time *name* 0 "The counter for anonymous variable names.")
+
+(defun-compile-time make-variable (&optional (name nil name?))
+  "Creates and returns a new variable. Variables are assigned a name
+which is only used to identify the variable when it is printed. If the
+parameter NAME is given then it is assigned as the name of the
+variable. Otherwise, a unique name is assigned. The parameter NAME can
+be any Lisp object."
+  (let ((variable
+          #-screamer-clos
+          (make-variable-internal :name (if name? name (incf *name*)))
+          #+screamer-clos
+          (make-instance 'variable :name (if name? name (incf *name*)))))
+    (setf (variable-value variable) variable)
+    variable))
+
+
+(defun-compile-time integers-between (low high)
+  (cond ((and (typep low 'fixnum) (typep high 'fixnum))
+         ;; KLUDGE: Don't change this to a LOOP, since in some implementations
+         ;; (eg. Lispworks) non-trivial LOOP generates MACROLETs that can't be
+         ;; supported by WALK.
+         (do ((result nil)
+              (i low (1+ i)))
+             ((> i high) (nreverse result))
+           (declare (type fixnum i))
+           (push i result)))
+        (t
+         ;; KLUDGE: As above.
+         (do ((result nil)
+              (i low (1+ i)))
+             ((> i high) (nreverse result))
+           (push i result)))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline booleanp)))
+(defun-compile-time booleanp (x)
+  "Returns true iff X is T or NIL."
+  (typep x 'boolean))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline infinity-min)))
+(defun-compile-time infinity-min (x y) (and x y (min x y)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline infinity-max)))
+(defun-compile-time infinity-max (x y) (and x y (max x y)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline infinity-+)))
+(defun-compile-time infinity-+ (x y) (and x y (+ x y)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline infinity--)))
+(defun-compile-time infinity-- (x y) (and x y (- x y)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline infinity-*)))
+(defun-compile-time infinity-* (x y) (and x y (* x y)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline roughly-=)))
+(defun-compile-time roughly-= (a b)
+  ;; "Tests approximate numeric equality using `*numeric-bounds-collapse-threshold*'"
+  (declare (optimize (speed 3) (debug 0)))
+  (serapeum:nest
+   (serapeum:with-subtype-dispatch number (fixnum ratio single-float double-float) a)
+   (serapeum:with-subtype-dispatch number (fixnum ratio single-float double-float) b)
+   (or (= a b)
+       ;; For floats, also allow them to be "close enough"
+       (and (floatp a) (floatp b)
+            (<= (abs (- a b))
+                *numeric-bounds-collapse-threshold*)))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline roughly-<=)))
+(defun-compile-time roughly-<= (a b)
+  ;; "Tests approximate numeric equality using `*numeric-bounds-collapse-threshold*'"
+  (declare (optimize (speed 3) (debug 0)))
+  (or (<= a b) (roughly-= a b)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline roughly->=)))
+(defun-compile-time roughly->= (a b)
+  ;; "Tests approximate numeric equality using `*numeric-bounds-collapse-threshold*'"
+  (declare (optimize (speed 3) (debug 0)))
+  (or (>= a b) (roughly-= a b)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (list *cons-cache*)))
+(defvar-compile-time *cons-cache* (cons nil nil)
+  "A cache of conses, to hopefully reduce memory usage")
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (type (and fixnum (integer 0)) *cons-cache-len*)))
+(defvar-compile-time *cons-cache-len* 0
+  "DO NOT MODIFY THIS!!!")
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (type (and fixnum (integer 1)) +cons-cache-max-len+)))
+(defconst-compile-time +cons-cache-max-len+ 2048
+  "Note: Must be between 1 and (1- `most-positive-fixnum')")
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline cached-cons)))
+(defun-compile-time cached-cons (a b)
+  (declare
+   (optimize (speed 3)
+             (space 3)
+             (debug 0)))
+  (if (cdr *cons-cache*)
+      (let ((c (cdr *cons-cache*)))
+        (setf (cdr *cons-cache*) (cdr c)
+              (car c) a (cdr c) b)
+        (decf *cons-cache-len*)
+        c)
+      (cons a b)))
+
+(defun-compile-time release-cons (c)
+  (declare
+   (optimize (speed 3)
+             (space 3)
+             (debug 0)))
+  (when (and (consp c)
+             ;; Cache isn't already full to capacity.
+             (< *cons-cache-len* +cons-cache-max-len+))
+    ;; Insert cons as the second element of the cache
+    (rotatef (cdr c) (cdr *cons-cache*) c)
+    ;; NOTE: Remove contained objects for garbage collection
+    (setf (cadr *cons-cache*) nil)
+    (incf *cons-cache-len*)))
+
+(defun-compile-time possibly-load-time-value-form (form &optional environment)
+  (if (constantp form environment)
+    `(load-time-value ,form)
+    form))
+
+(defmacro-compile-time cached-list-internal (v &rest vals &environment env)
+  `(cached-cons
+    ,(possibly-load-time-value-form v env)
+    ,(when vals `(cached-list-internal ,@vals))))
+(defmacro-compile-time cached-list (v &rest vals)
+  `(the list (cached-list-internal ,v ,@vals)))
+
+(defmacro-compile-time cached-list*-internal (v &optional v2 &rest vals &environment env)
+  `(cached-cons
+    ,(possibly-load-time-value-form v env)
+    ,(if vals
+         `(cached-list* ,v2 ,@vals)
+         (possibly-load-time-value-form v2 env))))
+(defmacro-compile-time cached-list* (v &rest vals)
+  `(the list (cached-list*-internal ,v ,@vals)))
+
+(defun-compile-time release-list (l)
+  (declare (list l)
+           (optimize (speed 3)
+                     (space 3)))
+  (iter:iter
+    (iter:for x initially l then y)
+    (iter:for y = (cdr x))
+    (iter:while y)
+    (release-cons x)))
+
+(defmacro-compile-time cached-push (v place)
+  `(setf ,place (cached-cons ,v ,place)))
+
+(defun-compile-time cached-mapcar (f s)
+  "Mapcar on one sequence at a time, but uses
+`*cons-cache*' to reduce consing.
+
+Note that performance optimizations can rarely
+be generalized; use your own judgement and
+experimentation to determine the value of this
+in comparison to `cl:mapcar'"
+  (s:nest
+   ;; Remove the `nil' added to the front
+   (rest)
+   ;; Get the head of the collected list
+   ;; Note that the first item was tracking
+   ;; the tail of the collection so we could
+   ;; keep adding to the end.
+   (second)
+   (reduce (lambda (a b)
+             (prog2 (setf (cdr (first a))
+                          (cached-list (funcall f b)))
+                 (cached-cons (rest (car a)) (cdr a))
+               (release-cons a)))
+           s
+           :initial-value
+           (let ((temp (cached-cons s nil)))
+             (cached-cons temp temp)))))
+
+
+(defun-compile-time notf (f)
+  (lambda (&rest xs)
+    (not (apply f xs))))
+(defun-compile-time andf (&rest fs)
+  (lambda (&rest xs)
+    (every (rcurry #'apply xs) fs)))
+(defun-compile-time orf (&rest fs)
+  (lambda (&rest xs)
+    (some (rcurry #'apply xs) fs)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (hash-table *function-record-table*)))
 (defvar-compile-time *function-record-table* (make-hash-table :test #'equal)
   "The function record table.")
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (list *ordered-lambda-list-keywords*)))
 (defvar-compile-time *ordered-lambda-list-keywords*
     '(&optional &rest &key &allow-other-keys &aux)
   "The allowed lambda list keywords in order.")
 
 (defmacro-compile-time choice-point-internal (form)
   `(catch '%fail
-     (let ((*nondeterministic?* t))
+     (let* ((toplevel (typep *nondeterministic-context* '(not null)))
+            (*nondeterministic-context* (or *nondeterministic-context* (s:dict))))
+       (declare (ignorable toplevel))
        (unwind-protect ,form
          (unwind-trail-to trail-pointer)))))
 
 (defmacro-compile-time choice-point-external (&rest forms)
-  ;; note: Is it really better to use VECTOR-PUSH-EXTEND than CONS for the
+  ;; NOTE: Is it really better to use VECTOR-PUSH-EXTEND than CONS for the
   ;;       trail?
   `(let ((trail-pointer (fill-pointer *trail*))) ,@forms))
 
@@ -138,26 +550,39 @@ disable it. Default is platform dependent.")
                          (:predicate nondeterministic-function?-internal))
   function)
 
+(define-condition-compile-time screamer-error (error)
+    ((message :initarg :message :initform nil)
+     (args :initarg :args :initform nil))
+  (:documentation "Class for errors thrown by Screamer.")
+  (:report (lambda (condition stream)
+             (format stream
+                     "Encountered Screamer error:~2%~A"
+                     (apply #'format nil
+                            (slot-value condition 'message)
+                            (slot-value condition 'args))))))
+
 (defun-compile-time screamer-error (header &rest args)
-  (apply
-   #'error
-   (concatenate
-    'string
-    header
-    "~2%There are eight types of nondeterministic contexts:
+  (error 'screamer-error
+         :message (concatenate
+                   'string
+                   header
+                   "~2%There are eight types of nondeterministic contexts:
 
   1. the body of a function defined with SCREAMER::DEFUN
   2. the body of a FOR-EFFECTS macro invocation
-  3. the body of an ALL-VALUES macro invocation
-  4. the first argument of a ONE-VALUE macro invocation
-  5. the body of a PRINT-VALUES macro invocation
-  6. the second argument of an ITH-VALUE macro invocation
-  7. the body of a POSSIBLY? macro invocation
-  8. the body of a NECESSARILY? macro invocation.
+  3. the body of an ALL-VALUES or ALL-VALUES-PROB macro invocation
+  4. the body of an N-VALUES or N-VALUES-PROB macro invocation
+  5. the first argument of a ONE-VALUE macro invocation
+  6. the body of a PRINT-VALUES macro invocation
+  7. the second argument of an ITH-VALUE or KTH-VALUE macro invocation
+  8. the body of a POSSIBLY? macro invocation
+  9. the body of a NECESSARILY? macro invocation.
+ 10. the body of a UNIQUELY? macro invocation.
 
 Note that the default forms of &OPTIONAL and &KEY arguments and the
 initialization forms of &AUX variables are always deterministic
-contexts even though they may appear inside a SCREAMER::DEFUN.") args))
+contexts even though they may appear inside a SCREAMER::DEFUN.")
+         :args args))
 
 (defun-compile-time get-function-record (function-name)
   (or (gethash function-name *function-record-table*)
@@ -166,10 +591,10 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
 
 (defun-compile-time peal-off-documentation-string-and-declarations
     (body &optional documentation-string?)
-  ;; note: This will need to be done as well for LOCALLY and MACROLET when we
+  ;; NOTE: This will need to be done as well for LOCALLY and MACROLET when we
   ;;       eventually implement them.
-  ;; needs work: This requires that the documentation string preceed all
-  ;;             declarations which needs to be fixed.
+  ;; TODO: This requires that the documentation string preceed all
+  ;;       declarations which needs to be fixed.
   (let (documentation-string declarations)
     (when (and documentation-string?
                (not (null body))
@@ -181,17 +606,37 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                        (consp (first body))
                        (eq (first (first body)) 'declare))
             (return))
-      (push (first body) declarations)
-      (pop body))
+          (cached-push (first body) declarations)
+          (pop body))
     (values body (reverse declarations) documentation-string)))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline self-evaluating?)))
 (defun-compile-time self-evaluating? (thing)
+  (declare (optimize (speed 3) (space 3)))
   (and (not (consp thing))
        (or (not (symbolp thing))
            (null thing)
            (eq thing t)
            (eq (symbol-package thing) (symbol-package :x)))))
 
+(defun-compile-time valid-macro? (thing &optional env)
+  (declare (optimize (speed 3) (space 3) (debug 0)))
+  (and (consp thing)
+       (symbolp (first thing))
+       (macro-function (first thing) env)
+       ;; NOTE: Relying on user and implementation
+       ;; to detect this failure-case
+       ;; ;; Doesn't expand to itself
+       ;; (not (equal (macroexpand thing env) thing))
+       ))
+(defun-compile-time external-macro? (thing &optional env)
+  (and (valid-macro? thing env)
+       (not (member (symbol-package (first thing))
+                    '(:screamer)))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline quotify)))
 (defun-compile-time quotify (thing)
   (if (self-evaluating? thing) thing `',thing))
 
@@ -219,7 +664,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
 (defun-compile-time every-other (list)
   (cond ((null list) list)
         ((null (rest list)) list)
-        (t (cons (first list) (every-other (rest (rest list)))))))
+        (t (cached-cons (first list) (every-other (rest (rest list)))))))
 
 (defun-compile-time check-lambda-list-internal (lambda-list &optional mode)
   (cond
@@ -292,9 +737,9 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
           (error "&ALLOW-OTHER-KEYS must not be followed by a parameter: ~S"
                  lambda-list))))
   (let ((keywords
-         (remove-if-not #'(lambda (argument)
-                            (member argument lambda-list-keywords :test #'eq))
-                        lambda-list)))
+          (remove-if-not #'(lambda (argument)
+                             (member argument lambda-list-keywords :test #'eq))
+                         lambda-list)))
     (unless (every #'(lambda (keyword)
                        (member keyword *ordered-lambda-list-keywords* :test #'eq))
                    keywords)
@@ -373,6 +818,11 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                                   environment))
       (funcall map-function lambda-list 'lambda-list)))
 
+;;; TODO: Fix this to get nondeterminism working properly with return-from calls
+;;; NOTE: The above with TAGBODY fixes could also allow macroexpanding loops
+;;; and then making them nondeterministic, rather than having to put looping
+;;; constructs in top-level defuns
+;;; NOTE: See the `dotimes' test case for a failing test involving tags
 (defun-compile-time walk-block
     (map-function reduce-function screamer? partial? nested? form environment)
   (unless (null (rest (last form))) (error "Improper BLOCK: ~S" form))
@@ -443,6 +893,10 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                   environment)
       (funcall map-function nil 'quote)))
 
+;;; TODO: Set up walkers for labels and flet forms
+;;; to be converted into local functions on the trail,
+;;; NOTE: The above would allow implementing recursion
+;;; as local functions, rather than needing SCREAMER::DEFUN
 (defun-compile-time walk-flet/labels
     (map-function reduce-function screamer? partial? nested? form environment
                   form-type)
@@ -808,6 +1262,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                                (every-other (rest (rest form))))))
       (funcall map-function form 'setq)))
 
+;;; TODO: Get this to work properly with tag calls
 (defun-compile-time walk-tagbody
     (map-function reduce-function screamer? partial? nested? form environment)
   (unless (null (rest (last form))) (error "Improper TAGBODY: ~S" form))
@@ -905,10 +1360,114 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                                 (rest (rest form))))))
       (funcall map-function form 'unwind-protect)))
 
+(defun-compile-time walk-handler-bind
+    (map-function reduce-function screamer? partial? nested? form environment
+                  &aux (form-type 'handler-bind))
+  (unless (null (rest (last form))) (error "Improper ~S: ~S" form-type form))
+  (unless (>= (length form) 2)
+    (error "~S must have BINDINGS: ~S" form-type form))
+  (unless (and (listp (second form))
+               (null (rest (last (second form))))
+               (every #'(lambda (binding)
+                          (and (consp binding)
+                                   (null (rest (last binding)))
+                                   (or (= (length binding) 1)
+                                       (= (length binding) 2))
+                                   (symbolp (first binding))))
+                      (second form)))
+    (error "Invalid BINDINGS for ~S: ~S" form-type form))
+  (if reduce-function
+      (funcall
+       reduce-function
+       (funcall map-function form form-type)
+       (funcall reduce-function
+                (reduce reduce-function
+                        (mapcar #'(lambda (binding)
+                                    (walk map-function
+                                          reduce-function
+                                          screamer?
+                                          partial?
+                                          nested?
+                                          (second binding)
+                                          environment))
+                                (second form)))
+                (reduce reduce-function
+                        (mapcar #'(lambda (subform)
+                                    (walk map-function
+                                          reduce-function
+                                          screamer?
+                                          partial?
+                                          nested?
+                                          subform
+                                          environment))
+                                (rest (rest form))))))
+      (funcall map-function form form-type)))
+
+(defun-compile-time walk-handler/restart-case
+    (map-function reduce-function screamer? partial? nested? form environment
+                  form-type)
+  (unless (null (rest (last form))) (error "Improper ~S: ~S" form-type form))
+  (let ((bindings (rest (rest form))))
+    (unless (and (listp bindings)
+                 (null (rest (last bindings)))
+                 (every #'(lambda (binding)
+                            (and (consp binding)
+                                 (null (rest (last binding)))
+                                 ;; type
+                                 (symbolp (first binding))
+                                 ;; handler arglist
+                                 (listp (second binding))))
+                        bindings))
+      (error "Invalid BINDINGS for ~S: ~S" form-type form)))
+  (if reduce-function
+      (funcall
+       reduce-function
+       (funcall map-function form 'unwind-protect)
+       (funcall reduce-function
+                (walk map-function
+                      reduce-function
+                      screamer?
+                      partial?
+                      nested?
+                      (second form)
+                      environment)
+                (reduce reduce-function
+                        (mapcar #'(lambda (binding)
+                                    (walk map-function
+                                          reduce-function
+                                          screamer?
+                                          partial?
+                                          nested?
+                                          `(lambda (second binding)
+                                             ,@(rest (rest binding)))
+                                          environment))
+                                (rest (rest form))))))
+      (funcall map-function form 'unwind-protect)))
+
+(defun-compile-time walk-ignore-errors
+    (map-function reduce-function screamer? partial? nested? form environment
+                  &aux (form-type 'ignore-errors))
+  (unless (null (rest (last form))) (error "Improper ~S: ~S" form form-type))
+  (if reduce-function
+      (funcall reduce-function
+               (funcall map-function form 'ignore-errors)
+               (reduce reduce-function
+                       (mapcar #'(lambda (subform)
+                                   (walk map-function
+                                         reduce-function
+                                         screamer?
+                                         partial?
+                                         nested?
+                                         subform
+                                         environment))
+                               (rest form))))
+      (funcall map-function form 'ignore-errors)))
+
+
 (defun-compile-time walk-for-effects
     (map-function reduce-function screamer? partial? nested? form environment)
   (unless (null (rest (last form))) (error "Improper FOR-EFFECTS: ~S" form))
-  ;; note: We used to think that we should never walk the body of FOR-EFFECTS
+  ;; NOTE: We used to think that we should never walk the body of FOR-EFFECTS
   ;;       as we thought that the walker would get confused on the code
   ;;       generated by FOR-EFFECTS and that FOR-EFFECTS called
   ;;       CPS-CONVERT-PROGN on its body and that CPS-CONVERT-PROGN did the
@@ -1105,153 +1664,330 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
 ;;;  Other:
 ;;;   MACRO-CALL LAMBDA-CALL SYMBOL-CALL SETF-CALL
 
+;;; TODO: Improve testing for macrolet/symbol-macrolet
+
+(defvar-compile-time *screamer-macroexpansions* nil
+  "internal alist tracking lexical macros while they are expanded by `walk'")
+(eval-when (:compile-toplevel :load-toplevel :execute)
+     (declaim (list *screamer-macroexpansions*)))
+
+(defun-compile-time expand-lexical-environments (form &optional environment)
+  "EXPERIMENTAL
+Expands macrolet/symbol-macrolet forms and their invocations.
+Returns 2 values, a modified form to be processed by WALK and
+the updated value of `*screamer-macroexpansions*'.
+
+SHOULD NOT BE INVOKED OUTSIDE OF `walk'!"
+  (declare
+   (optimize (speed 3) (space 3) (debug 0)))
+  (let ((*screamer-macroexpansions* *screamer-macroexpansions*))
+    (macrolet ((call-expansion (form env)
+                 `(destructuring-bind (f e)
+                      (expand-lexical-environments ,form ,env)
+                    ;; (print (list 'recursive 'form f 'expansions e))
+                    (setf *screamer-macroexpansions* e)
+                    f)))
+      (list
+       (ematch form
+         ;; If an empty declare form, get rid of it
+         ;; TODO: Do we need this?
+         ((list 'declare) nil)
+         ;; If a quoted form or declaration, ignore it
+         ((list* (or 'quote 'declare) _) form)
+         ;; If an empty macrolet or symbol-macrolet, ignore it
+         ((list* (or 'macrolet 'symbol-macrolet) nil body)
+          `(let nil ,@body))
+         ;; If a macrolet, expand and save the defs and expand the body.
+         ((list* 'macrolet defs body)
+          ;; Iterate through the defs and collect their lexical definitions
+          (iter:iter
+            ;; Removing duplicate definitions the same way SBCL resolves them,
+            ;; to avoid infinite loops
+            (iter:for (name args . def-body) in (remove-duplicates defs :key #'first :from-end t))
+            (let* (
+                   ;; Walk def. This automatically expands it as well,
+                   ;; using the current lexical environment to do so.
+                   (new-def-let-wrapper
+                     (walk (lambda (form form-type) (declare (ignore form-type)) form) nil
+                           t nil nil
+                           `(let () ,@def-body) environment))
+                   (new-def-body (nthcdr 2 new-def-let-wrapper))
+                   ;; Create macro function for def
+                   ;; FIXME: Uses EVAL!!!
+                   (replacer (eval `(lambda ,args ,@new-def-body))))
+              ;; Push macro function to tracked lexical environment
+              (push `(,name . ,replacer) *screamer-macroexpansions*)))
+          ;; NOTE: Old version
+          ;; Push the lexical macro definitions onto `*screamer-macroexpansions*'
+          ;; (setf *screamer-macroexpansions*
+          ;;       (append
+          ;;        ;; Iterate through the defs and collect their lexical definitions
+          ;;        (iter:iter
+          ;;          (iter:for (name args . def-body) in defs)
+          ;;          (let* (
+          ;;                 ;; Walk def. This automatically expands it as well,
+          ;;                 ;; using the current lexical environment to do so.
+          ;;                 (new-def-let-wrapper
+          ;;                   (walk (lambda (form form-type) (declare (ignore form-type)) form) nil
+          ;;                         t nil nil
+          ;;                         `(let () ,@def-body) environment))
+          ;;                 (new-def-body (nthcdr 2 new-def-let-wrapper))
+          ;;                 ;; Create macro function for def
+          ;;                 ;; FIXME: Uses EVAL!!!
+          ;;                 (replacer (eval `(lambda ,args ,@new-def-body))))
+          ;;            ;; Collect macro function to add to tracked lexical environment
+          ;;            (iter:collect `(,name . ,replacer))))
+          ;;        *screamer-macroexpansions*))
+          ;; Expand the body with the new lexical macroexpansions
+          `(let nil ,@(mapcar (compose #'first (rcurry #'expand-lexical-environments environment)) body)))
+         ;; If a symbol-macrolet, expand and save the defs and expand the body.
+         ((list* 'symbol-macrolet defs body)
+          ;; Iterate through the defs and collect their lexical definitions
+          (iter:iter
+            ;; Removing duplicate definitions the same way SBCL resolves them,
+            ;; to avoid infinite loops
+            (iter:for (name . def-body) in (remove-duplicates defs :key #'first :from-end t))
+            (let* (
+                   ;; FIXME: Uses EVAL!!!
+                   ;; Create macro function for def
+                   (replacer (eval `(lambda () ',@def-body))))
+              ;; (print (list 'symbol-macro-body `(',@def-body)))
+              ;; Push labelled symbol macro function to the tracked lexical environment
+              (push `((symbol ,name) . ,replacer) *screamer-macroexpansions*)))
+          ;; NOTE: Old version
+          ;; Push the lexical symbol-macro definitions onto `*screamer-macroexpansions*'
+          ;; (setf *screamer-macroexpansions*
+          ;;       (append
+          ;;        ;; Iterate through the defs and collect their lexical definitions
+          ;;        (iter:iter
+          ;;          (iter:for (name . def-body) in defs)
+          ;;          (let* (
+          ;;                 ;; Expand def based on parent env
+          ;;                 ;; (new-def-body (mapcar (compose #'first (rcurry #'expand-lexical-environments environment)) def-body))
+          ;;                 ;; FIXME: Currently does nothing!!!
+          ;;                 ;; (new-def-body def-body)
+          ;;                 ;; Create macro function for def
+          ;;                 (replacer (eval `(lambda () ',@def-body))))
+          ;;            ;; (print (list 'symbol-macro-body `(',@def-body)))
+          ;;            ;; Collect labelled symbol macro function to add to tracked lexical environment
+          ;;            (iter:collect `((symbol ,name) . ,replacer))))
+          ;;        *screamer-macroexpansions*))
+          ;; Expand the body with the new lexical macroexpansions
+          `(let nil ,@(mapcar (compose #'first (rcurry #'expand-lexical-environments environment)) body)))
+         ;; If an ordinary macro, expand it step by step
+         ;; NOTE: Shouldn't be needed since walk calls this at every step, and
+         ;; walk also expands macros when it finds them
+         ;; ((guard (list* form-name _)
+         ;;         (and
+         ;;          (print (list 'name form-name))
+         ;;          (symbolp (first form))
+         ;;          (valid-macro? form environment)
+         ;;          (not (equal form (macroexpand-1 form environment)))
+         ;;          ))
+         ;;  (let ((*macroexpand-hook* #'funcall))
+         ;;    (print (list "expanding-macro" form (macroexpand form environment)))
+         ;;    (call-expansion (macroexpand form environment) environment)))
+         ;; If a known lexical macro, expand it and then look at the result
+         ((guard (list* form-name form-args)
+                 (assoc form-name *screamer-macroexpansions*))
+          (let* ((match (assoc form-name *screamer-macroexpansions*))
+                 ;; Get the macroexpansion function
+                 (converter (cdr match)))
+            (declare (function converter))
+            ;; (print '(known-macro))
+            ;; Call the macroexpansion function on the args and look at the result
+            (call-expansion (apply converter form-args) environment)))
+         ;; If a known lexical symbol-macro, expand it and look at the result
+         ((guard (type symbol)
+                 (assoc `(symbol ,form) *screamer-macroexpansions* :test 'equal))
+          (let* ((match (assoc (list 'symbol form) *screamer-macroexpansions* :test 'equal))
+                 ;; Get the macroexpansion function
+                 (converter (cdr match)))
+            (declare (function converter))
+            ;; (print `(known-symbol ,form match ,match))
+            (call-expansion (funcall converter) environment)))
+         ;; If the form doesn't match the lexical expansion cases, walk the form.
+         ;; Note that `walk' (seemingly?) relies on the map-function to call it
+         ;; recursively when lacking a `reduce-function', rather than calling itself,
+         ;; so the below doesn't create multiple nested recursive processes or similar.
+         ;; (and (print "surrendering") (walk walk-map-function nil t nil nil form environment))
+         (_ form))
+       *screamer-macroexpansions*))))
+
 (defun-compile-time walk
     (map-function reduce-function screamer? partial? nested? form environment)
+  (declare
+   (optimize (speed 3) (space 3))
+   (type (or function null) map-function reduce-function))
+  ;; TODO: Add MACROLET walking (via trivial-environments since this can't
+  ;; otherwise be done portably, with a fallback to fail on this case?)
   ;; needs work: Cannot walk MACROLET or special forms not in both CLtL1 and
   ;;             CLtL2.
-  (cond
-    ((self-evaluating? form) (funcall map-function form 'quote))
-    ((symbolp form) (funcall map-function form 'variable))
-    ((eq (first form) 'block)
-     (walk-block
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'catch)
-     (walk-catch
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'eval-when)
-     (walk-eval-when
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'flet)
-     (walk-flet/labels
-      map-function reduce-function screamer? partial? nested? form environment
-      'flet))
-    ((eq (first form) 'function)
-     (walk-function
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'go) (walk-go map-function form))
-    ((eq (first form) 'if)
-     (walk-if map-function reduce-function screamer? partial? nested? form
-              environment))
-    ((eq (first form) 'labels)
-     (walk-flet/labels
-      map-function reduce-function screamer? partial? nested? form environment
-      'labels))
-    ((eq (first form) 'let)
-     (walk-let/let*
-      map-function reduce-function screamer? partial? nested? form environment
-      'let))
-    ((eq (first form) 'let*)
-     (walk-let/let*
-      map-function reduce-function screamer? partial? nested? form environment
-      'let*))
-    ;; needs work: This is a temporary kludge to support MCL.
-    ((and (eq (first form) 'locally) (null (fourth form)))
-     (walk map-function reduce-function screamer? partial? nested? (third form)
-           environment))
-    ((eq (first form) 'multiple-value-call)
-     (walk-multiple-value-call
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'multiple-value-prog1)
-     (walk-multiple-value-prog1
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'progn)
-     (walk-progn
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'progv)
-     (walk-progv
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'quote) (walk-quote map-function form))
-    ((eq (first form) 'return-from)
-     (walk-return-from
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'setq)
-     (walk-setq
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'tagbody)
-     (walk-tagbody
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'the)
-     (walk-the
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'throw)
-     (walk-throw
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((eq (first form) 'unwind-protect)
-     (walk-unwind-protect
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((and screamer? (eq (first form) 'for-effects))
-     (walk-for-effects
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((and screamer? (eq (first form) 'setf))
-     (walk-setf
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((and screamer? (eq (first form) 'local))
-     (let ((*local?* t))
+  (destructuring-bind (form *screamer-macroexpansions*)
+      (expand-lexical-environments form environment)
+    ;; (print (list 'expansion-done 'form form 'expansions-known *screamer-macroexpansions*))
+    (cond
+      ((self-evaluating? form) (funcall map-function form 'quote))
+      ((symbolp form) (funcall map-function form 'variable))
+
+      ((eq (first form) 'block)
+       (walk-block
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'catch)
+       (walk-catch
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'eval-when)
+       (walk-eval-when
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'flet)
+       (walk-flet/labels
+        map-function reduce-function screamer? partial? nested? form environment
+        'flet))
+      ((eq (first form) 'function)
+       (walk-function
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'go) (walk-go map-function form))
+      ((eq (first form) 'if)
+       (walk-if map-function reduce-function screamer? partial? nested? form
+                environment))
+      ((eq (first form) 'labels)
+       (walk-flet/labels
+        map-function reduce-function screamer? partial? nested? form environment
+        'labels))
+      ((eq (first form) 'let)
+       (walk-let/let*
+        map-function reduce-function screamer? partial? nested? form environment
+        'let))
+      ((eq (first form) 'let*)
+       (walk-let/let*
+        map-function reduce-function screamer? partial? nested? form environment
+        'let*))
+      ;; needs work: This is a temporary kludge to support MCL.
+      ((and (eq (first form) 'locally) (null (fourth form)))
+       (walk map-function reduce-function screamer? partial? nested? (third form)
+             environment))
+      ((eq (first form) 'multiple-value-call)
+       (walk-multiple-value-call
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'multiple-value-prog1)
+       (walk-multiple-value-prog1
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'progn)
        (walk-progn
-        map-function reduce-function screamer? partial? nested? form
-        environment)))
-    ((and screamer? (eq (first form) 'global))
-     (let ((*local?* nil))
-       (walk-progn
-        map-function reduce-function screamer? partial? nested? form
-        environment)))
-    ((and screamer? (eq (first form) 'multiple-value-call-nondeterministic))
-     (walk-multiple-value-call-nondeterministic
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((and partial? (eq (first form) 'full)) (walk-full map-function form))
-    ((and (symbolp (first form))
-          (macro-function (first form) environment))
-     (walk-macro-call
-      map-function reduce-function screamer? partial? nested? form environment))
-    ((special-operator-p (first form))
-     (error "Cannot (currently) handle the special form ~S" (first form)))
-    (t (walk-function-call
-        map-function reduce-function screamer? partial? nested? form
-        environment))))
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'progv)
+       (walk-progv
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'quote) (walk-quote map-function form))
+      ((eq (first form) 'return-from)
+       (walk-return-from
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'setq)
+       (walk-setq
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'tagbody)
+       (walk-tagbody
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'the)
+       (walk-the
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'throw)
+       (walk-throw
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'unwind-protect)
+       (walk-unwind-protect
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'handler-bind)
+       (walk-handler-bind
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((eq (first form) 'handler-case)
+       (walk-handler/restart-case
+        map-function reduce-function screamer? partial? nested? form environment
+        'handler-case))
+      ((eq (first form) 'restart-case)
+       (walk-handler/restart-case
+        map-function reduce-function screamer? partial? nested? form environment
+        'restart-case))
+      ((eq (first form) 'ignore-errors)
+       (walk-ignore-errors
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((and screamer? (eq (first form) 'for-effects))
+       (walk-for-effects
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((and screamer? (eq (first form) 'setf))
+       (walk-setf
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((and screamer? (eq (first form) 'local))
+       (let ((*local?* t))
+         (walk-progn
+          map-function reduce-function screamer? partial? nested? form
+          environment)))
+      ((and screamer? (eq (first form) 'global))
+       (let ((*local?* nil))
+         (walk-progn
+          map-function reduce-function screamer? partial? nested? form
+          environment)))
+      ((and screamer? (eq (first form) 'multiple-value-call-nondeterministic))
+       (walk-multiple-value-call-nondeterministic
+        map-function reduce-function screamer? partial? nested? form environment))
+      ((and partial? (eq (first form) 'full)) (walk-full map-function form))
+
+      ;; Dealing with macros
+      ((valid-macro? form environment)
+       ;; Walk macro call
+       (walk-macro-call
+        map-function reduce-function screamer? partial? nested? form environment))
+
+      ((special-operator-p (first form))
+       (error "Cannot (currently) handle the special form ~S" (first form)))
+
+      (t (walk-function-call
+          map-function reduce-function screamer? partial? nested? form
+          environment)))))
 
 (defun-compile-time process-subforms (function form form-type environment)
   (case form-type
     (lambda-list (error "This shouldn't happen"))
     ((variable go) form)
     ((eval-when)
-     (cons (first form)
-           (cons (second form)
-                 (mapcar #'(lambda (subform)
-                             (funcall function subform environment))
-                         (rest (rest form))))))
+     (cached-list* (first form)
+                   (second form)
+                   (mapcar #'(lambda (subform)
+                               (funcall function subform environment))
+                           (rest (rest form)))))
     ((flet labels)
      `(,(first form)
-        ,(mapcar
-          #'(lambda (binding)
-              (cl:multiple-value-bind (body declarations documentation-string)
-                  (peal-off-documentation-string-and-declarations
-                   (rest (rest binding)) t)
-                `(,(first binding)
-                   ;; needs work: To process subforms of lambda list.
-                   ,(second binding)
-                   ,@(if documentation-string (list documentation-string))
-                   ,@declarations
-                   ,@(mapcar
-                      #'(lambda (subform) (funcall function subform environment))
-                      body))))
-          (second form))
-        ,@(mapcar
-           #'(lambda (subform) (funcall function subform environment))
-           (rest (rest form)))))
+       ,(mapcar
+         #'(lambda (binding)
+             (cl:multiple-value-bind (body declarations documentation-string)
+                 (peal-off-documentation-string-and-declarations
+                  (rest (rest binding)) t)
+               `(,(first binding)
+                 ;; TODO: Fix to process subforms of lambda list.
+                 ,(second binding)
+                 ,@(if documentation-string (cached-list documentation-string))
+                 ,@declarations
+                 ,@(mapcar
+                    #'(lambda (subform) (funcall function subform environment))
+                    body))))
+         (second form))
+       ,@(mapcar
+          #'(lambda (subform) (funcall function subform environment))
+          (rest (rest form)))))
     ((let let*)
      (cl:multiple-value-bind (body declarations)
          (peal-off-documentation-string-and-declarations (rest (rest form)))
        `(,(first form)
-          ,(mapcar
-            #'(lambda (binding)
-                (if (and (consp binding) (= (length binding) 2))
-                    `(,(first binding)
-                       ,(funcall function (second binding) environment))
-                    binding))
-            (second form))
-          ,@declarations
-          ,@(mapcar
-             #'(lambda (subform) (funcall function subform environment)) body))))
+         ,(mapcar
+           #'(lambda (binding)
+               (if (and (consp binding) (= (length binding) 2))
+                   `(,(first binding)
+                     ,(funcall function (second binding) environment))
+                   binding))
+           (second form))
+         ,@declarations
+         ,@(mapcar
+            #'(lambda (subform) (funcall function subform environment)) body))))
     (progn
       `(progn ,@(mapcar
                  #'(lambda (subform) (funcall function subform environment))
@@ -1263,7 +1999,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
      (cl:multiple-value-bind (body declarations documentation-string)
          (peal-off-documentation-string-and-declarations
           (rest (rest (first form))) t)
-       ;; needs work: To process subforms of lambda list.
+       ;; TODO: Fix to process subforms of lambda list.
        `((lambda ,(second (first form))
            ,@(if documentation-string (list documentation-string))
            ,@declarations
@@ -1273,9 +2009,9 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
             #'(lambda (subform) (funcall function subform environment))
             (rest form)))))
     (otherwise
-     (cons (first form)
-           (mapcar #'(lambda (subform) (funcall function subform environment))
-                   (rest form))))))
+     (cached-cons (first form)
+                  (mapcar #'(lambda (subform) (funcall function subform environment))
+                          (rest form))))))
 
 (defun-compile-time deterministic? (form environment)
   (walk
@@ -1284,9 +2020,9 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
          ((symbol-call setf-call)
           (function-record-deterministic? (get-function-record (first form))))
          (multiple-value-call-nondeterministic nil)
-         ;; note: not really sure about CATCH, THROW and UNWIND-PROTECT
+         ;; NOTE: not really sure about CATCH, THROW and UNWIND-PROTECT
          (otherwise t)))
-   ;; note: potentially inefficient because must walk entire form even
+   ;; NOTE: potentially inefficient because must walk entire form even
    ;;       after it is known to be nondeterministic
    #'(lambda (&optional (x nil x?) y) (if x? (and x y) t))
    t
@@ -1302,9 +2038,9 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
          ((symbol-call setf-call)
           (function-record-deterministic? (get-function-record (first form))))
          (multiple-value-call-nondeterministic nil)
-         ;; note: not really sure about CATCH, THROW and UNWIND-PROTECT
+         ;; NOTE: not really sure about CATCH, THROW and UNWIND-PROTECT
          (otherwise t)))
-   ;; note: potentially inefficient because must walk entire form even
+   ;; NOTE: potentially inefficient because must walk entire form even
    ;;       after it is known to be nondeterministic
    #'(lambda (&optional (x nil x?) y) (if x? (and x y) t))
    t
@@ -1333,7 +2069,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
          (setq *local?*)
          (local-setf t)
          (otherwise nil)))
-   ;; note: potentially inefficient because must walk entire form even
+   ;; NOTE: potentially inefficient because must walk entire form even
    ;;       after it is known to need substitution
    #'(lambda (&optional (x nil x?) y) (if x? (or x y) '()))
    t
@@ -1347,7 +2083,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
             (declare (ignore form))
             (or (and *local?* (eq form-type 'setq))
                 (eq form-type 'local-setf)))
-        ;; note: potentially inefficient because must walk entire form even
+        ;; NOTE: potentially inefficient because must walk entire form even
         ;;       after it is known to contain a LOCAL SETF/SETQ special form
         #'(lambda (&optional (x nil x?) y) (if x? (or x y) '()))
         t
@@ -1382,7 +2118,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
             (indirect-callees-internal
              (rest function-names)
              (indirect-callees-internal
-              (callees function-name) (cons function-name callees)))))))
+              (callees function-name) (cached-cons function-name callees)))))))
 
 (defun-compile-time indirect-callees (function-name)
   (indirect-callees-internal (callees function-name) '()))
@@ -1392,7 +2128,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
         (function-names '()))
     (maphash #'(lambda (function-name function-record)
                  (declare (ignore function-record))
-                 (push function-name function-names))
+                 (cached-push function-name function-names))
              *function-record-table*)
     (dolist (caller function-names)
       (if (member function-name (callees caller) :test #'equal)
@@ -1408,7 +2144,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
             (indirect-callers-internal
              (rest function-names)
              (indirect-callers-internal
-              (callers function-name) (cons function-name callers)))))))
+              (callers function-name) (cached-cons function-name callers)))))))
 
 (defun-compile-time indirect-callers (function-name)
   (indirect-callers-internal (callers function-name) '()))
@@ -1422,7 +2158,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
             (get-setf-expansion (first pairs) environment)
           `(let* (,@(mapcar #'list vars vals)
                   (,dummy-argument ,(second pairs))
-                    (,d ,access-form))
+                  (,d ,access-form))
              (trail #'(lambda () ,(subst d (first stores) store-form)))
              ,@(if (null (rest (rest pairs)))
                    (list (subst dummy-argument (first stores) store-form))
@@ -1452,7 +2188,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
              (lambda-list (error "This shouldn't happen"))
              (variable (error "This shouldn't happen"))
              (block (let ((*block-tags*
-                           (cons (list (second form) nil) *block-tags*)))
+                            (cached-cons (list (second form) nil) *block-tags*)))
                       (process-subforms
                        #'perform-substitutions form form-type environment)))
              (function-lambda
@@ -1468,7 +2204,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                    (rest (rest (second form))) t)
                 (if (every #'(lambda (form) (deterministic? form environment))
                            body)
-                    ;; needs work: To process subforms of lambda list.
+                    ;; TODO: Fix to process subforms of lambda list.
                     `#'(lambda ,(second (second form))
                          ,@(if documentation-string (list documentation-string))
                          ,@declarations
@@ -1477,12 +2213,12 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                                 (perform-substitutions subform environment))
                             body))
                     (let ((continuation (gensym "CONTINUATION-")))
-                      ;; note: This conses every time #'(LAMBDA (...) ...) is
+                      ;; NOTE: This conses every time #'(LAMBDA (...) ...) is
                       ;;       accessed when it is nondeterministic. A small
                       ;;       price to pay for a lot of error checking.
                       `(make-nondeterministic-function
                         :function
-                        ;; needs work: To process subforms of lambda list.
+                        ;; TODO: Fix to process subforms of lambda list.
                         #'(lambda (,continuation ,@(second (second form)))
                             ,@(if documentation-string (list documentation-string))
                             ,@declarations
@@ -1496,13 +2232,13 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
               (if (function-record-deterministic?
                    (get-function-record (second form)))
                   form
-                  ;; note: This conses every time #'FOO  or #'(SETF FOO) is
+                  ;; NOTE: This conses every time #'FOO  or #'(SETF FOO) is
                   ;;       accessed when FOO or (SETF FOO) is nondeterministic.
                   ;;       A small price to pay for a lot of error checking.
                   `(make-nondeterministic-function
                     :function #',(cps-convert-function-name (second form)))))
              (go (let ((tag (assoc (second form) *tagbody-tags*)))
-                   ;; note: Can't issue an error here if tag not found since it
+                   ;; NOTE: Can't issue an error here if tag not found since it
                    ;;       might be outside the scope of a FOR-EFFECTS.
                    (if (and tag (second tag)) `(,(second tag)) form)))
              (quote (error "This shouldn't happen"))
@@ -1511,7 +2247,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                     (value (perform-substitutions
                             (if (= (length form) 3) (third form) nil)
                             environment)))
-                ;; note: Can't issue an error here if tag not found since it
+                ;; NOTE: Can't issue an error here if tag not found since it
                 ;;       might be outside the scope of a FOR-EFFECTS.
                 (if (and tag (second tag))
                     (possibly-beta-reduce-funcall
@@ -1522,9 +2258,9 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                        (process-subforms
                         #'perform-substitutions form form-type environment)))
              (tagbody (let ((*tagbody-tags*
-                             (append (mapcar #'(lambda (tag) (list tag nil))
-                                             (remove-if #'consp (rest form)))
-                                     *tagbody-tags*)))
+                              (append (mapcar #'(lambda (tag) (list tag nil))
+                                              (remove-if #'consp (rest form)))
+                                      *tagbody-tags*)))
                         (process-subforms
                          #'perform-substitutions form form-type environment)))
              (for-effects (perform-substitutions
@@ -1585,10 +2321,10 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
          (if (null types)
              (if (consp form)
                  `(multiple-value-call ,continuation ,form)
-                 ;; note: This optimization is technically unsound if FORM
+                 ;; NOTE: This optimization is technically unsound if FORM
                  ;;       is a symbol macro that returns multiple values.
                  `(funcall ,continuation ,form))
-             ;; note: This optimization assumes that there are no VALUES
+             ;; NOTE: This optimization assumes that there are no VALUES
              ;;       types.
              `(funcall ,continuation (the (and ,@types) ,form)))
          `(progn ,form (funcall ,continuation))))
@@ -1597,10 +2333,10 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
          (if (null types)
              (if (consp form)
                  `(multiple-value-call ,continuation ,form)
-                 ;; note: This optimization is technically unsound if FORM
+                 ;; NOTE: This optimization is technically unsound if FORM
                  ;;       is a symbol macro that returns multiple values.
                  `(,(second continuation) ,form))
-             ;; note: This optimization assumes that there are no VALUES
+             ;; NOTE: This optimization assumes that there are no VALUES
              ;;       types.
              `(,(second continuation) (the (and ,@types) ,form)))
          `(progn ,form (,(second continuation)))))
@@ -1612,11 +2348,11 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                ((eq (first (second (second continuation))) '&rest)
                 (if (null types)
                     `(let ((,(magic-continuation-argument continuation)
-                            (multiple-value-list ,form)))
+                             (multiple-value-list ,form)))
                        ;; Peal off LAMBDA, arguments, and DECLARE.
                        ,@(rest (rest (rest (second continuation)))))
                     `(let ((,(magic-continuation-argument continuation)
-                            (list (the (and ,@types) ,form))))
+                             (list (the (and ,@types) ,form))))
                        ;; Peal off LAMBDA, arguments, and DECLARE.
                        ,@(rest (rest (rest (second continuation)))))))
                ((or (and (consp form)
@@ -1629,20 +2365,16 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                     (symbol-package (magic-continuation-argument continuation)))
                 (if (null types)
                     `(let ((,(magic-continuation-argument continuation) ,form))
-                       ,@(if (and *dynamic-extent?* (is-magic-continuation? form))
-                             `((declare
-                                (dynamic-extent
-                                 ,(magic-continuation-argument continuation)))))
                        ;; Peal off LAMBDA, arguments, and DECLARE.
                        ,@(rest (rest (rest (second continuation)))))
                     `(let ((,(magic-continuation-argument continuation)
-                            (the (and ,@types) ,form)))
+                             (the (and ,@types) ,form)))
                        (declare
                         (type (and ,@types)
                               ,(magic-continuation-argument continuation)))
                        ;; Peal off LAMBDA, arguments, and DECLARE.
                        ,@(rest (rest (rest (second continuation)))))))
-               ;; note: This case may be unsoundly taken in the following cases:
+               ;; NOTE: This case may be unsoundly taken in the following cases:
                ;;       a. (MAGIC-CONTINUATION-ARGUMENT CONTINUATION) is a
                ;;          non-Screamer GENSYM. This can only happen if a
                ;;          a BINDING-VARIABLE is a GENSYM in CPS-CONVERT-LET*.
@@ -1674,7 +2406,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
               (is-magic-continuation? continuation))
     (error "Please report this bug; This shouldn't happen (D)"))
   (let ((dummy-argument (gensym "DUMMY-")))
-    ;; note: We could get rid of this bogosity by having two versions of each
+    ;; NOTE: We could get rid of this bogosity by having two versions of each
     ;;       nondeterministic function, one which returned a value and one which
     ;;       didn't.
     `#'(lambda (&rest ,dummy-argument)
@@ -1696,7 +2428,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
 (defun-compile-time cps-convert-block
     (name body continuation types value? environment)
   (let* ((c (gensym "CONTINUATION-"))
-         (*block-tags* (cons (list name c types value?) *block-tags*)))
+         (*block-tags* (cached-cons (list name c types value?) *block-tags*)))
     (possibly-beta-reduce-funcall
      `#'(lambda (,c)
           (declare (magic))
@@ -1748,11 +2480,11 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
          ,(cps-convert-progn body continuation types value? environment))
       (let* ((binding (first bindings))
              (binding-variable
-              (if (symbolp binding) binding (first binding)))
+               (if (symbolp binding) binding (first binding)))
              (binding-form
-              (if (and (consp binding) (= (length binding) 2))
-                  (second binding)
-                  nil))
+               (if (and (consp binding) (= (length binding) 2))
+                   (second binding)
+                   nil))
              (dummy-argument (gensym "DUMMY-"))
              (other-arguments (gensym "OTHER-")))
         (cps-convert
@@ -1767,8 +2499,8 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                                 types
                                 value?
                                 environment
-                                (cons (list binding-variable dummy-argument)
-                                      new-bindings)))
+                                (cached-cons (list binding-variable dummy-argument)
+                                             new-bindings)))
          '()
          t
          environment))))
@@ -1788,11 +2520,11 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
              ,(cps-convert-progn body continuation types value? environment)))
       (let* ((binding (first bindings))
              (binding-variable
-              (if (symbolp binding) binding (first binding)))
+               (if (symbolp binding) binding (first binding)))
              (binding-form
-              (if (and (consp binding) (= (length binding) 2))
-                  (second binding)
-                  nil))
+               (if (and (consp binding) (= (length binding) 2))
+                   (second binding)
+                   nil))
              (other-arguments (gensym "OTHER-")))
         (cps-convert
          binding-form
@@ -1832,7 +2564,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
               (declare (magic))
               ,(cps-convert-multiple-value-call-internal
                 nondeterministic? function (rest forms) continuation types value?
-                environment (cons dummy-argument arguments)))
+                environment (cached-cons dummy-argument arguments)))
          nil
          t
          environment))))
@@ -1873,7 +2605,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
          types
          t
          environment))
-      (cps-convert-progn (cons form forms) continuation types nil environment)))
+      (cps-convert-progn (cached-cons form forms) continuation types nil environment)))
 
 (defun-compile-time cps-convert-progn
     (body continuation types value? environment)
@@ -1895,7 +2627,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
   (let ((tag (assoc name *block-tags* :test #'eq)))
     (if (and tag (second tag))
         (cps-convert result (second tag) (third tag) (fourth tag) environment)
-        ;; note: Can't issue an error here if tag not found since it might be
+        ;; NOTE: Can't issue an error here if tag not found since it might be
         ;;       outside the scope of a FOR-EFFECTS. Thus we must compile a
         ;;       RETURN-FROM nondeterministic code to deterministic code.
         ;;       Likewise, can't issue an error here if tag is found but
@@ -1945,41 +2677,42 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
 
 (defun-compile-time cps-convert-tagbody
     (body continuation types value? environment)
-  (let ((segments (list (list 'header)))
-        (*tagbody-tags* *tagbody-tags*)) ;cool!
-    (dolist (form body)
-      (if (consp form)
-          (push form (rest (first segments)))
-          (let ((c (gensym "CONTINUATION-")))
-            (push (list form c) *tagbody-tags*)
-            (push (list c) segments))))
-    (push nil (rest (first segments)))
-    (let ((segments (reverse segments))
-          (dummy-argument (gensym "DUMMY-"))
-          (other-arguments (gensym "OTHER-")))
-      ;; needs work: The closures created by LABELS functions aren't declared to
-      ;;             have DYNAMIC-EXTENT since I don't know how to do this in
-      ;;             Common Lisp.
-      `(labels ,(mapcar
-                 #'(lambda (segment)
-                     (let ((next (rest (member segment segments :test #'eq))))
-                       `(,(first segment)
-                          (&optional ,dummy-argument &rest ,other-arguments)
-                          (declare (ignore ,dummy-argument ,other-arguments))
-                          ,(cps-convert-progn
-                            (reverse (rest segment))
-                            (if next `#',(first (first next)) continuation)
-                            (if next '() types)
-                            (or next value?)
-                            environment))))
-                 (rest segments))
-         ,(let ((next (rest segments)))
-               (cps-convert-progn
-                (reverse (rest (first segments)))
-                (if next `#',(first (first next)) continuation)
-                (if next '() types)
-                (or next value?)
-                environment))))))
+  (s:nest
+   (let ((segments (list (list 'header)))
+         (*tagbody-tags* *tagbody-tags*)) ;cool!
+     (dolist (form body)
+       (if (consp form)
+           (cached-push form (rest (first segments)))
+           (let ((c (gensym "CONTINUATION-")))
+             (cached-push (list form c) *tagbody-tags*)
+             (cached-push (list c) segments))))
+     (cached-push nil (rest (first segments))))
+   (let ((segments (reverse segments))
+         (dummy-argument (gensym "DUMMY-"))
+         (other-arguments (gensym "OTHER-"))))
+   `(labels ,(mapcar
+              #'(lambda (segment)
+                  (let ((next (rest (member segment segments :test #'eq))))
+                    `(,(first segment)
+                      (&optional ,dummy-argument &rest ,other-arguments)
+                      (declare (ignore ,dummy-argument ,other-arguments))
+                      ,(cps-convert-progn
+                        (reverse (rest segment))
+                        (if next `#',(first (first next)) continuation)
+                        (if next '() types)
+                        (or next value?)
+                        environment))))
+              (rest segments))
+      (declare (dynamic-extent
+                ,@(mapcar (lambda (seg) `(function ,(first seg)))
+                          (rest segments))))
+      ,(let ((next (rest segments)))
+         (cps-convert-progn
+          (reverse (rest (first segments)))
+          (if next `#',(first (first next)) continuation)
+          (if next '() types)
+          (or next value?)
+          environment)))))
 
 (defun-compile-time cps-convert-local-setf/setq
     (arguments continuation types value? environment)
@@ -2036,8 +2769,8 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
          `#'(lambda (,c)
               (declare (magic))
               (,(cps-convert-function-name function-name)
-                ,c
-                ,@(reverse dummy-arguments)))
+               ,c
+               ,@(reverse dummy-arguments)))
          '()
          (if value? continuation (void-continuation continuation))
          t))
@@ -2055,7 +2788,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                 types
                 value?
                 environment
-                (cons dummy-argument dummy-arguments)))
+                (cached-cons dummy-argument dummy-arguments)))
          '()
          t
          environment))))
@@ -2090,7 +2823,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                 types
                 value?
                 environment
-                (cons dummy-argument dummy-arguments)))
+                (cached-cons dummy-argument dummy-arguments)))
          '()
          t
          environment))))
@@ -2187,7 +2920,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                             (rest form) continuation types value? environment))
                   (the (cps-convert (third form)
                                     continuation
-                                    (cons (second form) types)
+                                    (cached-cons (second form) types)
                                     value?
                                     environment))
                   (for-effects (possibly-beta-reduce-funcall
@@ -2233,7 +2966,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                    (cl:multiple-value-bind (body declarations)
                        (peal-off-documentation-string-and-declarations
                         (rest (rest (first form))) t)
-                     ;; note: The documentation string is lost for lambda calls
+                     ;; NOTE: The documentation string is lost for lambda calls
                      ;;       that are CPS Converted.
                      (cps-convert-let
                       (mapcar #'list (second (first form)) (rest form))
@@ -2278,7 +3011,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
         nil))
 
 (defun-compile-time compute-callees (body environment)
-  ;; note: What bogosity in Common Lisp! UNION should allow zero arguments and
+  ;; NOTE: What bogosity in Common Lisp! UNION should allow zero arguments and
   ;;       return NIL as the identity element for use by REDUCE.
   (reduce
    #'union
@@ -2293,7 +3026,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
     (setf (function-record-callees function-record) callees)))
 
 (defun-compile-time determine-whether-deterministic (function-name environment)
-  ;; note: This is using the current rather than the saved ENVIRONMENT.
+  ;; NOTE: This is using the current rather than the saved ENVIRONMENT.
   (let* ((function-record (get-function-record function-name)))
     (setf (function-record-deterministic? function-record)
           (and (every #'(lambda (form) (deterministic? form environment))
@@ -2304,15 +3037,15 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
 
 (defun-compile-time determine-whether-callers-are-deterministic
     (function-name function-names environment)
-  ;; note: This is using the current rather than the saved ENVIRONMENT.
+  ;; NOTE: This is using the current rather than the saved ENVIRONMENT.
   (dolist (caller (callers function-name))
     (unless (member caller function-names :test #'equal)
       (determine-whether-deterministic caller environment)
       (determine-whether-callers-are-deterministic
-       caller (cons caller function-names) environment))))
+       caller (cached-cons caller function-names) environment))))
 
 (defun-compile-time function-definition (function-name environment)
-  ;; note: This is using the current rather than the saved ENVIRONMENT.
+  ;; NOTE: This is using the current rather than the saved ENVIRONMENT.
   (let* ((function-record (get-function-record function-name))
          (lambda-list (function-record-lambda-list function-record))
          (body (function-record-body function-record)))
@@ -2320,7 +3053,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
         (peal-off-documentation-string-and-declarations body t)
       (if (function-record-deterministic? function-record)
           (let ((*block-tags* (list (list function-name nil))))
-            ;; needs work: To process subforms of lambda list.
+            ;; TODO: Fix to process subforms of lambda list.
             (list `(cl:defun ,function-name ,lambda-list
                      ,@(if documentation-string (list documentation-string))
                      ,@declarations
@@ -2329,7 +3062,7 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                                body))
                   `(declare-deterministic ',function-name)))
           (let* ((continuation (gensym "CONTINUATION-"))
-                 ;; note: Could provide better TYPES and VALUE? here.
+                 ;; NOTE: Could provide better TYPES and VALUE? here.
                  (*block-tags* (list (list function-name continuation '() t))))
             (list `(cl:defun ,function-name ,lambda-list
                      ,@(if documentation-string (list documentation-string))
@@ -2363,28 +3096,28 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
                   `(declare-nondeterministic ',function-name)))))))
 
 (defun-compile-time modified-function-definitions (function-name environment)
-  ;; note: This is using the current rather than the saved ENVIRONMENT.
+  ;; NOTE: This is using the current rather than the saved ENVIRONMENT.
   (let ((function-record (get-function-record function-name))
         (callers (indirect-callers function-name))
         (function-records '()))
     (setf (function-record-old-deterministic? function-record)
           (function-record-deterministic? function-record))
     (setf (function-record-deterministic? function-record) t)
-    (push function-record function-records)
+    (cached-push function-record function-records)
     (dolist (caller callers)
       (let ((function-record (get-function-record caller)))
         (unless (member function-record function-records :test #'eq)
           (setf (function-record-old-deterministic? function-record)
                 (function-record-deterministic? function-record))
           (setf (function-record-deterministic? function-record) t)
-          (push function-record function-records))))
+          (cached-push function-record function-records))))
     (dolist (caller callers)
       (dolist (callee (callees caller))
         (let ((function-record (get-function-record callee)))
           (unless (member function-record function-records :test #'eq)
             (setf (function-record-old-deterministic? function-record)
                   (function-record-deterministic? function-record))
-            (push function-record function-records)))))
+            (cached-push function-record function-records)))))
     (determine-whether-deterministic function-name environment)
     (determine-whether-callers-are-deterministic function-name nil environment)
     (let ((definitions (function-definition function-name environment)))
@@ -2402,36 +3135,39 @@ contexts even though they may appear inside a SCREAMER::DEFUN.") args))
               (setf definitions
                     (append (function-definition caller environment)
                             definitions)))))
-      ;; note: This is so that macroexpand without compile doesn't get out of
+      ;; NOTE: This is so that macroexpand without compile doesn't get out of
       ;;       sync.
       (dolist (function-record function-records)
         (setf (function-record-deterministic? function-record)
               (function-record-old-deterministic? function-record)))
+      ;; TODO: Test the below before uncommenting!
+      ;; (release-list callers)
+      ;; (release-list function-records)
       definitions)))
 
 ;;; The protocol
 
 (defmacro-compile-time defun
     (function-name lambda-list &body body &environment environment)
-  (let ((*nondeterministic-context?* t))
+  (let ((*compiling-nondeterministic-context?* t))
     (check-function-name function-name)
     (let* ((callees (compute-callees body environment))
            (function-record (get-function-record function-name))
            (function-record-lambda-list
-            (function-record-lambda-list function-record))
+             (function-record-lambda-list function-record))
            (function-record-body (function-record-body function-record))
            (function-record-callees (function-record-callees function-record))
            (function-record-deterministic?
-            (function-record-deterministic? function-record))
+             (function-record-deterministic? function-record))
            (function-record-old-deterministic?
-            (function-record-old-deterministic? function-record))
+             (function-record-old-deterministic? function-record))
            (function-record-screamer?
-            (function-record-screamer? function-record)))
+             (function-record-screamer? function-record)))
       (cache-definition function-name lambda-list body callees)
       (let ((modified-function-definitions
-             ;; note: This is using the current rather than the saved ENVIRONMENT.
-             (modified-function-definitions function-name environment)))
-        ;; note: This is so that macroexpand without compile doesn't get out of
+              ;; NOTE: This is using the current rather than the saved ENVIRONMENT.
+              (modified-function-definitions function-name environment)))
+        ;; NOTE: This is so that macroexpand without compile doesn't get out of
         ;;       sync.
         (setf (function-record-lambda-list function-record)
               function-record-lambda-list)
@@ -2474,6 +3210,93 @@ most recent choice-point."
               ,(first alternatives)
               (either ,@(rest alternatives))))))
 
+(defmacro-compile-time either-prob-internal (&body alternatives)
+  ;; FIXME: ref to operators providing nondeterministic contexts
+  (cond ((not alternatives)
+         '(fail))
+        ((not (rest alternatives))
+         (let* ((alt (first alternatives))
+                (val (first alt))
+                (prob (second alt)))
+           (prog1
+               `(progn
+                  (trail-prob nil (* (current-probability)
+                                     ,prob))
+                  ,val)
+             ;; TODO: Figure out why using `release-cons' here
+             ;; leads to a stack overflow
+             ;; (release-cons alternatives)
+             )))
+        (t
+         `(if (a-boolean)
+              (either-prob-internal ,(first alternatives))
+              (either-prob-internal ,@(rest alternatives))))))
+
+(defmacro-compile-time either-prob (&body alternatives)
+  "Nondeterministically evaluates and returns the value of one of its
+ALTERNATIVES, and updates the current probability accordingly.
+
+Acts as EITHER, but alternatives are 2-element lists
+of values and probabilities.
+
+Probabilities must be provided as numbers, which will be normalized
+to probabilities between 0 and 1 (i.e. (either-prob (1 2) (2 1/2))
+would give 4/5 chance to 1 and 1/5 chance to 2).
+
+Probabilities cannot be provided as forms that evaluate
+to numbers.
+
+If any choices are provided without associated probabilities
+(i.e. not a 2-element list with the second element a number),
+then they will be assigned the average probability number of
+those elements where such was provided. If no elements
+match this pattern, then the uniform prior will be used.
+
+If a choice is a 2-element list with the second element nil,
+it will be treated as if the first element was the value
+and no probability was provided (i.e. (either-prob ((+ 1) nil) 2)
+gives equal probability to 1 and 2)."
+  (flet ((normalize (alt-list)
+           (let* ((prob-pred (andf #'listp
+                                   (compose #'numberp
+                                            #'second)
+                                   (compose (curry #'= 2)
+                                            #'length)))
+                  (prob-provided (s:~>> alt-list
+                                        ;; Filter by valid probability values
+                                        (s:filter prob-pred)
+                                        ;; Extract probability values
+                                        (mapcar #'second)))
+                  (prob-provided (or prob-provided (list 1)))
+                  (prob-sum (apply #'+ prob-provided))
+                  (prob-avg (/ prob-sum (length prob-provided)))
+                  (prob-sum (* prob-avg (length alt-list)))
+                  (prob-ignore-pred (andf #'listp
+                                          (compose #'null
+                                                   #'second)
+                                          (compose (curry #'= 2)
+                                                   #'length)))
+                  (alt-list (mapcar (lambda (elem)
+                                      (if (funcall prob-ignore-pred elem)
+                                          (list (first elem)
+                                                prob-avg)
+                                          elem))
+                                    alt-list))
+                  (normalized (mapcar (lambda (elem)
+                                        (if (funcall prob-pred elem)
+                                            (list (first elem)
+                                                  (/ (second elem)
+                                                     prob-sum))
+                                            (list elem
+                                                  (/ prob-avg
+                                                     prob-sum))))
+                                      alt-list)))
+             (list prob-provided)
+             (list alt-list)
+             normalized)))
+    `(either-prob-internal
+       ,@(sort (normalize alternatives) #'> :key #'second))))
+
 (defmacro-compile-time local (&body body &environment environment)
   "Evaluates BODY in the same fashion as PROGN except that all SETF and SETQ
 forms lexically nested in its body result in local side effects which are
@@ -2510,6 +3333,7 @@ rather than macros. This should be completely transparent to the user."
                #'(lambda (form) (perform-substitutions form environment))
                body))))
 
+;;; TODO: Figure out how to make LOOP work with global
 (defmacro-compile-time global (&body body &environment environment)
   "Evaluates BODY in the same fashion as PROGN except that all SETF and SETQ
 forms lexically nested in its body result in global side effects which are not
@@ -2546,9 +3370,339 @@ A FOR-EFFECTS expression can appear in both deterministic and nondeterministic
 contexts. Irrespective of what context the FOR-EFFECTS appears in, BODY are
 always in a nondeterministic context. A FOR-EFFECTS expression is is always
 deterministic."
-  `(choice-point
-    ,(let ((*nondeterministic-context?* t))
-          (cps-convert-progn body '#'fail nil nil environment))))
+  `(prog1
+       (catch '%escape
+         (let ((*screamer-failures* 0))
+           (choice-point
+            ,(let ((*compiling-nondeterministic-context?* t))
+               (cps-convert-progn body '#'fail nil nil environment)))))
+     (unless *nondeterministic-context*
+       (setf *pure-cache* nil))))
+
+
+(defvar *last-value-cons* nil
+  "Internal variable tracking the end of `*screamer-results*'
+for purposes of result collection.
+
+Used in other methods (like `call/cc') to maintain stable
+backtracking/collection with nonstandard control flows.")
+
+(defun copy-output-value (value)
+  (etypecase value
+    (cons (copy-tree value))
+    (hash-table (let ((ret (copy-hash-table value)))
+                  (maphash (lambda (k v) (setf (gethash k ret) (copy-output-value v))) ret)
+                  ret))
+    (sequence (let ((ret (copy-seq value)))
+                (dotimes (idx (length ret))
+                  (setf (elt ret idx)
+                        (copy-output-value (elt ret idx))))
+                ret))
+    (structure-object (copy-structure value))
+    (t value)))
+
+(defmacro-compile-time all-values (&body body)
+  "Evaluates BODY as an implicit PROGN and returns a list of all of the
+nondeterministic values yielded by the it.
+
+These values are produced by repeatedly evaluating the body and backtracking
+to produce the next value, until the body fails and yields no further values.
+
+Accordingly, local side effects performed by the body while producing each
+value are undone before attempting to produce subsequent values, and all local
+side effects performed by the body are undone upon exit from ALL-VALUES.
+
+Returns a list containing NIL if BODY is empty.
+
+An ALL-VALUES expression can appear in both deterministic and nondeterministic
+contexts. Irrespective of what context the ALL-VALUES appears in, the BODY is
+always in a nondeterministic context. An ALL-VALUES expression itself is
+always deterministic.
+
+ALL-VALUES is analogous to the `bagof' primitive in Prolog."
+  (let ((values '*screamer-results*)
+        ;; TODO: Figure out why we can't make this a `gensym'
+        (value 'value))
+    `(let ((,values nil)
+           (*last-value-cons* nil))
+       (for-effects
+         (local (setf (gethash :screamer-accumulation-strategy *nondeterministic-context*) (list :all-values)))
+         (let* ((,value (progn ,@body))
+                (,value (copy-output-value ,value)))
+           (global (if (null ,values)
+                       (setf *last-value-cons* (list ,value)
+                             ,values *last-value-cons*)
+                       (setf (rest *last-value-cons*) (list ,value)
+                             *last-value-cons* (rest *last-value-cons*))))))
+       (if *possibility-consolidator*
+           (flet ((merge-vals (vals)
+                    (let ((prev nil))
+                      (mapc (lambda (v)
+                              (unless (position v prev
+                                                :test *possibility-consolidator*)
+                                (push v prev)))
+                            vals)
+                      (list vals)
+                      prev)))
+             (merge-vals ,values))
+           ,values))))
+
+(defmacro-compile-time all-values-prob (&body body)
+  "Evaluates BODY as an implicit PROGN and returns a list pairing all of the
+nondeterministic values yielded by it with their corresponding probabilities.
+
+Other than the output format, semantics are equivalent to
+ALL-VALUES.
+
+Note that some possibilities may have duplicate return values.
+
+Note that the probabilities are measured with respect to the
+distributions provided at probabilistic choice points; if
+constraints or FAIL calls remove potential branches, then the
+sum of the probabilities returned will be less than 1."
+  (let ((values '*screamer-results*)
+        (pointer (gensym "enclosing-trail-pointer"))
+        ;; TODO: Figure out why we can't make this a `gensym'
+        (value 'value))
+    (alexandria:with-gensyms (v merge-vals prev prev-val)
+      `(let ((,values '())
+             (*last-value-cons* nil)
+             ;; Reset probability
+             (,pointer (prog1 (fill-pointer *trail*)
+                         (trail-prob nil 1))))
+         ;; Process BODY
+         (for-effects
+           (local (setf (gethash :screamer-accumulation-strategy *nondeterministic-context*) (list :all-values)))
+           (let* ((,value (progn ,@body))
+                  (,value (copy-output-value ,value)))
+             (global (if (null ,values)
+                         (setf *last-value-cons* (list
+                                                  (list ,value
+                                                        (current-probability *trail*)))
+                               ,values *last-value-cons*)
+                         (setf (rest *last-value-cons*) (list
+                                                         (list ,value
+                                                               (current-probability *trail*)))
+                               *last-value-cons* (rest *last-value-cons*))))))
+         ;; Return to enclosing trail context
+         (unwind-trail-to ,pointer)
+         ;; Consolidate probabilities
+         (if *possibility-consolidator*
+             (flet ((,merge-vals (vals)
+                      (let ((,prev nil))
+                        (mapc (lambda (,v)
+                                (if-let (,prev-val (assoc (first ,v) ,prev
+                                                         :test *possibility-consolidator*))
+                                  (incf (second ,prev-val)
+                                               (second ,v))
+                                  (push ,v ,prev)))
+                              vals)
+                        ,prev)))
+               (declare (inline ,merge-vals))
+               (,merge-vals ,values))
+             ,values)))))
+
+(defmacro-compile-time expected-prob (&body body)
+  "Returns the sum of the probabilities of all the values produced by
+ALL-VALUES-PROB.
+
+If there are no non-probabilistic branches in BODY, then this corresponds
+to the total probability of the constraints in BODY being satisfied."
+  `(reduce (lambda (a b) (+ a (second b)))
+    (all-values-prob
+      ,@body)
+    :initial-value 0))
+
+(defmacro-compile-time expected-value (&body body)
+  "Returns the sum of each value produced by body times its probability,
+divided by the sum of the probabilities.
+
+If there are no non-probabilistic branches in BODY, then this corresponds
+to the expected value of the output of BODY.
+
+Throws an exception if body outputs any non-numeric value.
+
+Returns NIL if all branches of BODY fail."
+  (with-gensyms (aggregates)
+    `(let ((,aggregates
+             (funcall (s:juxt (s:op (reduce #'+ _ :key (curry #'reduce #'*)))
+                              (s:op (reduce #'+ _ :key #'second)))
+                      (all-values-prob ,@body))))
+       (prog1
+           (unless (zerop (second ,aggregates))
+             (/ (first ,aggregates) (second ,aggregates)))
+         ;; Release the juxt list to the cons cache
+         (list ,aggregates))))
+  ;; NOTE: Old version of this code
+  ;; `(s:nest
+  ;;   (funcall (lambda (x)
+  ;;              (prog1
+  ;;                  (unless (zerop (second x))
+  ;;                    (/ (first x) (second x)))
+  ;;                ;; Release the juxt list to the cons cache
+  ;;                (list x))))
+  ;;   (funcall (s:juxt (lambda (x) (reduce #'+ x :key (curry #'reduce #'*)))
+  ;;                    (lambda (x) (reduce #'+ x :key #'second))))
+  ;;   (all-values-prob ,@body))
+  )
+
+(defmacro-compile-time n-values ((n &key (default nil default-on-failure)) &body body)
+  "Returns the first N nondeterministic values yielded by BODY.
+
+N must be an integer denoting the number of values to return, or a form
+producing such an integer.
+
+No further execution of BODY is attempted after it successfully yields the
+desired value.
+
+If BODY fails before yielding the N values to be returned, then if DEFAULT is
+provided it is evaluated and its value returned instead. If DEFAULT is not
+specified, the values that were produced so far are returned.
+Note that DEFAULT can be specified as `nil'.
+
+Local side effects performed by BODY are undone when N-VALUES returns, but
+side effects performed by DEFAULT and N defer to the context outside N-VALUES
+for this behavior.
+
+An N-VALUES expression can appear in both deterministic and nondeterministic
+contexts. Irrespective of what context the N-VALUES appears in, BODY is
+always in a nondeterministic context, while DEFAULT and N are in whatever
+context the N-VALUES appears in.
+
+An N-VALUES expression is nondeterministic if DEFAULT is present and is
+nondeterministic, or if N is nondeterministic. Otherwise it is deterministic.
+
+If DEFAULT is present and nondeterministic, and if BODY fails, then it is
+possible to backtrack into the DEFAULT and for the N-VALUES expression to
+nondeterministically return multiple times.
+
+If N is nondeterministic then the N-VALUES expression operates
+nondeterministically on each value of N. In this case, backtracking for each
+value of BODY and DEFAULT is nested in, and restarted for, each backtrack of
+N."
+  (when (numberp n) (assert (typep n '(integer 0))))
+  (let* ((acc-strat `(gethash :screamer-accumulation-strategy *nondeterministic-context*))
+         ;; TODO: Figure out why we can't make this a `gensym'
+         (value 'value)
+         (value-list '*screamer-results*))
+    `(block n-values
+       (let* ((,value-list nil)
+              (*last-value-cons* nil))
+         (declare ((or cons null) ,value-list))
+         (or
+          (for-effects
+            ;; Store the accumulation strategy
+            (local (setf ,acc-strat (list :n-values (value-of ,n))))
+            (unless (zerop (second ,acc-strat))
+              (global
+                (let* ((,value (progn ,@body))
+                       (,value (copy-output-value ,value)))
+
+                  ;; Add the value to the collected list
+                  (appendf ,value-list (list ,value))
+                  ;; (if (null ,value-list)
+                  ;;     (setf *last-value-cons* (list ,value)
+                  ;;           ,value-list *last-value-cons*)
+                  ;;     (setf (rest *last-value-cons*) (list ,value)
+                  ;;           *last-value-cons* (rest *last-value-cons*)))
+                  (when (>= (length ,value-list) (second ,acc-strat))
+                    ;; (return-from n-values ,value-list)
+                    (escape ,value-list))))))
+          ,(if default-on-failure default value-list))))))
+
+(defmacro-compile-time n-values-prob ((n &key (default nil default-on-failure)) &body body)
+  "Identical to N-VALUES, but returns pairs of values and probabilities.
+See the docstring of `ALL-VALUES-PROB' for more details."
+  (when (numberp n) (assert (typep n '(integer 0))))
+  (let ((acc-strat `(gethash :screamer-accumulation-strategy *nondeterministic-context*))
+        ;; TODO: Figure out why we can't make this a `gensym'
+        (value 'value)
+        (value-list '*screamer-results*)
+        (pointer (gensym "enclosing-trail-pointer")))
+    `(block n-values
+       (let ((,value-list nil)
+             (*last-value-cons* nil)
+             ;; Reset probability
+             (,pointer (prog1 (fill-pointer *trail*)
+                         (trail-prob nil 1))))
+         (declare ((or cons null) ,value-list))
+         ;; Process BODY
+         (prog1
+             (or
+              (for-effects
+                (local (setf ,acc-strat (list :n-values (value-of ,n))))
+                (unless (zerop (second ,acc-strat))
+                  (let* ((,value (progn ,@body))
+                         (,value (copy-output-value ,value))
+                         (,value (list ,value
+                                       (current-probability *trail*))))
+                    ;; Add the value to the collected list
+                    (appendf ,value-list (list ,value))
+                    ;; (if (null ,value-list)
+                    ;;     (setf *last-value-cons* (list ,value)
+                    ;;           ,value-list *last-value-cons*)
+                    ;;     (setf (rest *last-value-cons*) (list ,value)
+                    ;;           *last-value-cons* (rest *last-value-cons*)))
+                    (when (>= (length ,value-list) (second ,acc-strat))
+                      ;; Return to enclosing trail context
+                      (unwind-trail-to ,pointer)
+                      (escape ,value-list)))))
+              ,(if default-on-failure default value-list))
+           ;; Return to enclosing trail context
+           (unwind-trail-to ,pointer))))))
+
+(defmacro-compile-time kth-value ((k &key (default '(fail))) &body body)
+  "Returns the Kth nondeterministic value yielded by BODY.
+
+K must be an integer. The first nondeterministic value yielded by BODY is
+numbered zero, the second one, etc. The Kth value is produced by repeatedly
+evaluating BODY, backtracking through and discarding the first K values and
+deterministically returning the next value produced.
+
+No further execution of BODY is attempted after it successfully yields the
+desired value.
+
+If BODY fails before yielding both the I values to be discarded, as well as
+the desired Kth value, then DEFAULT is evaluated and its value returned
+instead. DEFAULT defaults to \(FAIL) if not present.
+
+Local side effects performed by BODY are undone when KTH-VALUE returns, but
+local side effects performed by DEFAULT and by I are not undone when KTH-VALUE
+returns.
+
+An KTH-VALUE expression can appear in both deterministic and nondeterministic
+contexts. Irrespective of what context the KTH-VALUE appears in, BODY is
+always in a nondeterministic context, while DEFAULT and I are in whatever
+context the KTH-VALUE appears in.
+
+An KTH-VALUE expression is nondeterministic if DEFAULT is present and is
+nondeterministic, or if I is nondeterministic. Otherwise it is deterministic.
+
+If DEFAULT is present and nondeterministic, and if BODY fails, then it is
+possible to backtrack into the DEFAULT and for the KTH-VALUE expression to
+nondeterministically return multiple times.
+
+If I is nondeterministic then the KTH-VALUE expression operates
+nondeterministically on each value of I. In this case, backtracking for each
+value of BODY and DEFAULT is nested in, and restarted for, each backtrack of
+I."
+  `(car
+    (last
+     (n-values ((1+ ,k) :default (list ,default))
+       ,@body))))
+
+(defmacro-compile-time ith-value (i form &optional (default '(fail)))
+  "DEPRECATED
+This form is retained for compatibility with classic Screamer. Please use
+`KTH-VALUE' instead."
+  (let ((counter (gensym "I")))
+    `(block ith-value
+       (let ((,counter (value-of ,i)))
+         (for-effects (let ((value ,form))
+                        (if (zerop ,counter)
+                            (return-from ith-value value)
+                            (decf ,counter))))
+         ,default))))
 
 (defmacro-compile-time one-value (form &optional (default '(fail)))
   "Returns the first nondeterministic value yielded by FORM.
@@ -2575,9 +3729,7 @@ If DEFAULT is present and nondeterministic, and if FORM fails, then it is
 possible to backtrack into the DEFAULT and for the ONE-VALUE form to
 nondeterministically return multiple times. ONE-VALUE is analogous to the cut
 primitive \(`!') in Prolog."
-  `(block one-value
-     (for-effects (return-from one-value ,form))
-     ,default))
+  `(kth-value (0 :default ,default) ,form))
 
 (defmacro-compile-time possibly? (&body body)
   "Evaluates BODY as an implicit PROGN in nondeterministic context,
@@ -2611,86 +3763,136 @@ appears in, its body is always in a nondeterministic context. A NECESSARILY?
 expression is always deterministic."
   `(let ((result t))
      (one-value
-      (let ((value (progn ,@body)))
-        (when value (setf result value) (fail))
-        value)
-      result)))
-
-(defmacro-compile-time all-values (&body body)
-  "Evaluates BODY as an implicit PROGN and returns a list of all of the
-nondeterministic values yielded by the it.
-
-These values are produced by repeatedly evaluating the body and backtracking
-to produce the next value, until the body fails and yields no further values.
-
-Accordingly, local side effects performed by the body while producing each
-value are undone before attempting to produce subsequent values, and all local
-side effects performed by the body are undone upon exit from ALL-VALUES.
-
-Returns a list containing NIL if BODY is empty.
-
-An ALL-VALUES expression can appear in both deterministic and nondeterministic
-contexts. Irrespective of what context the ALL-VALUES appears in, the BODY is
-always in a nondeterministic context. An ALL-VALUES expression itself is
-always deterministic.
-
-ALL-VALUES is analogous to the `bagof' primitive in Prolog."
-  (let ((values (gensym "VALUES"))
-        (last-value-cons (gensym "LAST-VALUE-CONS")))
-    `(let ((,values '())
-           (,last-value-cons nil))
-       (for-effects
          (let ((value (progn ,@body)))
-           (global (if (null ,values)
-                       (setf ,last-value-cons (list value)
-                             ,values ,last-value-cons)
-                       (setf (rest ,last-value-cons) (list value)
-                             ,last-value-cons (rest ,last-value-cons))))))
-       ,values)))
+           (when value (setf result value) (fail))
+           value)
+         result)))
 
-(defmacro-compile-time ith-value (i form &optional (default '(fail)))
-  "Returns the Ith nondeterministic value yielded by FORM.
+(defmacro-compile-time uniquely? (&body body)
+  "Evaluates BODY as an implicit PROGN in nondeterministic context,
+returning true if the body has exactly one possible value.
 
-I must be an integer. The first nondeterministic value yielded by FORM is
-numbered zero, the second one, etc. The Ith value is produced by repeatedly
-evaluating FORM, backtracking through and discarding the first I values and
-deterministically returning the next value produced.
+The body is repeatedly backtracked as long as it has only returned up to one
+value or until it fails and returns no values, whichever comes first.
 
-No further execution of FORM is attempted after it successfully yields the
-desired value.
+Returns the unique value yielded by the body if such a value exists, otherwise
+returns NIL.
 
-If FORM fails before yielding both the I values to be discarded, as well as
-the desired Ith value, then DEFAULT is evaluated and its value returned
-instead. DEFAULT defaults to \(FAIL) if not present.
+Local side effects performed by the body are undone when UNIQUELY? returns.
 
-Local side effects performed by FORM are undone when ITH-VALUE returns, but
-local side effects performed by DEFAULT and by I are not undone when ITH-VALUE
-returns.
+A UNIQUELY? expression can appear in both deterministic and
+nondeterministic contexts. Irrespective of what context the UNIQUELY?
+appears in, its body is always in a nondeterministic context. A UNIQUELY?
+expression is always deterministic."
+  (with-gensyms (result)
+    `(let ((,result (n-values (2) ,@body)))
+       (when (= 1 (length ,result))
+         (car ,result)))))
 
-An ITH-VALUE expression can appear in both deterministic and nondeterministic
-contexts. Irrespective of what context the ITH-VALUE appears in, FORM is
-always in a nondeterministic context, while DEFAULT and I are in whatever
-context the ITH-VALUE appears in.
+;;; Memoization
+(defvar-compile-time *pure-cache* nil
+  "An alist storing cached location-keys and
+corresponding cache hashmaps for `screamer:pure'
+forms")
 
-An ITH-VALUE expression is nondeterministic if DEFAULT is present and is
-nondeterministic, or if I is nondeterministic. Otherwise it is deterministic.
+;; TODO: Remove prints in the below
+(cl:defun cache-pure-ensure (location-key)
+  ;; (print "ensure")
+  (cdr (or (assoc location-key *pure-cache* :test 'equal)
+           (progn
+             (push (cons location-key (s:dict))
+                   *pure-cache*)
+             (first *pure-cache*)))))
 
-If DEFAULT is present and nondeterministic, and if FORM fails, then it is
-possible to backtrack into the DEFAULT and for the ITH-VALUE expression to
-nondeterministically return multiple times.
+(cl:defun cache-pure-retrieve (location-key parameters)
+  ;; (print "retrieve")
+  (let* ((cache (cache-pure-ensure location-key)))
+    ;; (format t "~%pre-retrieve cache: ~A" cache)
+    ;; (print "hel")
+    ;; (format t "retrieving loc ~A params ~A. output ~A"
+    ;;         location-key
+    ;;         parameters
+    ;;         cache)
+    (gethash parameters cache)))
 
-If I is nondeterministic then the ITH-VALUE expression operates
-nondeterministically on each value of I. In this case, backtracking for each
-value of FORM and DEFAULT is nested in, and restarted for, each backtrack of
-I."
-  (let ((counter (gensym "I")))
-    `(block ith-value
-       (let ((,counter (value-of ,i)))
-         (for-effects (let ((value ,form))
-                        (if (zerop ,counter)
-                            (return-from ith-value value)
-                            (decf ,counter))))
-         ,default))))
+(cl:defun cache-pure-put (location-key parameters value)
+  (let* ((cache (cache-pure-ensure location-key))
+         (value (etypecase value
+                  (list (copy-tree value))
+                  (vector (copy-array value))
+                  (t value))))
+    ;; (format t "~%putting loc ~A params ~A value ~A into ~A"
+    ;;         location-key
+    ;;         parameters
+    ;;         value
+    ;;         cache)
+    (setf (gethash parameters cache) value)
+    ;; (format t "~%post-put cache: ~A" cache)
+    value))
+
+;;; TODO: Finish and validate the PURE functionality
+;;; TODO: Figure out if the name should stay PURE or change to something
+;;; else.
+;;; MEMO maybe? Seems like that would conflict with actual memoization
+;;; packages though...
+;;; SCREAMER-MEMO or SCREAMER-PURE are verbose, but at least not conflicting?
+;;;
+;; FIXME: Seems to be some bug in pure-values?
+(serapeum:example
+  ;; Test case
+  (all-values (fib-cached (a-member-of '(0 1 2 3 4 5 6 7 8))))
+  ;; Works
+  (screamer::defun fib-cached (idx)
+    (screamer::pure-one-value (idx)
+      (or
+       (case idx (0 0) (1 1) (2 1))
+       (+ (fib-cached (1- idx)) (fib-cached (- idx 2))))))
+  ;; Does bad things
+  (screamer::defun fib-cached (idx)
+    (screamer::pure-values (idx)
+      (or
+       (case idx (0 0) (1 1) (2 1))
+       (+ (fib-cached (1- idx)) (fib-cached (- idx 2)))))))
+(defmacro-compile-time pure-values (parameters &body body &environment environment)
+  "EXPERIMENTAL
+Evaluates BODY as an implicit LOCAL form. PARAMETERS is a list of expressions
+whose outputs are treated as unique keys for this form; if a set of parameters has
+been previously encountered within the current instance of nondeterministic context,
+the output from that execution will be retrieved from cache without evaluating BODY.
+
+Note that all possible values of BODY are iterated through before PURE-VALUES starts
+emitting return values.
+
+Note that this is not a probabilistic form, and will not propagate probabilities in
+BODY to the containing nondeterministic context."
+  (declare (ignore environment))
+  (let ((loc-key (gensym "screamer-pure-values")))
+    (with-gensyms (param-outputs cache-value)
+      `(global
+         (let* ((,param-outputs (list ,@parameters))
+                (,cache-value (screamer::cache-pure-retrieve ',loc-key ,param-outputs)))
+           (a-member-of
+            (or ,cache-value
+                (screamer::cache-pure-put ',loc-key
+                                          ,param-outputs
+                                          (all-values
+                                            (local
+                                              ,@body))))))))))
+
+(defmacro-compile-time pure-one-value (parameters &body body &environment environment)
+  "EXPERIMENTAL
+Like PURE-VALUES, but only caches/outputs one value from the body, similar to ONE-VALUE"
+  (declare (ignore environment))
+  (let ((loc-key (gensym "screamer-pure-one-value")))
+    (with-gensyms (param-outputs cache-value)
+      `(global
+         (let* ((,param-outputs (list ,@parameters))
+                (,cache-value (screamer::cache-pure-retrieve ',loc-key ,param-outputs)))
+           (or ,cache-value
+               (screamer::cache-pure-put ',loc-key
+                                         ,param-outputs
+                                         (one-value (local ,@body)))))))))
+
 
 ;;; In classic Screamer TRAIL is unexported and UNWIND-TRAIL is exported. This
 ;;; doesn't seem very safe or sane: while users could conceivably want to use
@@ -2699,17 +3901,32 @@ I."
 ;;;
 ;;; So, we export TRAIL, and document UNWIND-TRAIL as being deprecated,
 ;;; and plan to delete it before 4.0.
-(defun trail (function)
-  "When called in non-deterministic context, adds FUNCTION to the trail.
+(defun trail (obj)
+  "When called in non-deterministic context, adds OBJ to the trail.
 Outside non-deterministic context does nothing.
 
 Functions on the trail are called when unwinding from a nondeterministic
 selection (due to either a normal return, or calling FAIL.)"
-  ;; note: Is it really better to use VECTOR-PUSH-EXTEND than CONS for the
+  ;; NOTE: Is it really better to use VECTOR-PUSH-EXTEND than CONS for the
   ;;       trail?
-  (when *nondeterministic?*
-    (vector-push-extend function *trail* 1024))
-  function)
+  (declare (optimize (speed 3) (space 3) (debug 0)))
+  (when *nondeterministic-context*
+    (vector-push-extend obj *trail* 1024))
+  obj)
+(defun trail-prob (obj prob)
+  (declare (number prob)
+           (optimize (speed 3) (space 3) (debug 0)))
+  (when *nondeterministic-context*
+    (vector-push-extend
+     (cond ((and obj prob) (list obj prob))
+           (obj obj)
+           (prob prob))
+     *trail*
+     1024)))
+
+(declaim (inline pop-trail))
+(defun pop-trail (trail)
+  (vector-pop trail))
 
 (defun unwind-trail-to (trail-pointer)
   (declare (fixnum trail-pointer))
@@ -2719,8 +3936,13 @@ selection (due to either a normal return, or calling FAIL.)"
   (let ((trail *trail*))
     (loop (when (<= (fill-pointer trail) trail-pointer)
             (return-from unwind-trail-to))
-          (funcall (vector-pop trail))
-          ;; note: This is to allow the trail closures to be garbage collected.
+          (let ((fun (pop-trail trail)))
+            (when (consp fun)
+              ;; Complex trail elements always have a function or nil as their first element
+              (setf fun (car fun)))
+            (when (functionp fun)
+              (funcall fun)))
+          ;; NOTE: This is to allow the trail closures to be garbage collected.
           (setf (aref trail (fill-pointer trail)) nil))))
 
 ;;; FIXME: Since Screamer doesn't use UNWIND-TRAIL even internally, it should
@@ -2735,6 +3957,97 @@ eg. undo effects of local assignments -- hence users should never call it. It
 is provided at the moment only for backwards compatibility with classic
 Screamer."
   (unwind-trail-to 0))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declare-nondeterministic 'collect-trail))
+(cl:defun collect-trail ()
+  "EXPERIMENTAL
+Pushes a copy of Screamer's `*trail*' to the `:trail' key of `*nondeterministic-context*'.
+
+Note that this function ignores `local' and `global'; the list of copies will continue
+growing until you exit nondeterministic context.
+
+Functions which process `*trail*' (e.g. `current-probability') can be used to
+extract information from the collected trails."
+  (screamer-error
+   "COLLECT-TRAIL is a nondeterministic function. As such, it must be called only~%~
+   from a nondeterministic context."))
+(cl:defun collect-trail-nondeterministic (continuation)
+  (push (copy-seq *trail*) (gethash :trail *nondeterministic-context*))
+  (funcall continuation t))
+
+
+(defun current-probability (&optional (trail *trail*))
+  (declare (optimize (speed 3)))
+  (labels ((zero-one (n)
+             (typecase n
+               ;; N is a number between 0 and 1
+               (number (<= 0 n 1))))
+           (get-trail-prob (elem)
+             (cond ((zero-one elem) elem)
+                   ((and (listp elem)
+                         (zero-one (second elem)))
+                    (second elem)))))
+    (the number
+         (or (find-if #'identity trail :from-end t :key #'get-trail-prob) 1))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declare-nondeterministic 'factor-prob))
+(cl:defun factor-prob (p)
+  "Multiply the current Screamer probability by P for the rest of this nondeterministic path.
+The current probability is determined by `current-probability'.
+
+Returns the new probability.
+
+Example:
+(all-values-prob (if (a-boolean-prob 3/4) (progn (factor-prob (/ 1 (current-probability))) (a-boolean-prob 1/2)) (fail)))
+=> ((T 1/2) (NIL 1/2))"
+  (declare (ignore p) (number p))
+  (screamer-error
+   "FACTOR-PROB is a nondeterministic function. As such, it must be called only~%~
+   from a nondeterministic context."))
+(cl:defun factor-prob-nondeterministic (continuation p)
+  (declare (function continuation) (number p)
+           (optimize (speed 3) (space 3) (debug 1)))
+  (choice-point-external
+   (trail-prob nil (* (current-probability) p))
+   (choice-point-internal
+    (funcall continuation (current-probability)))))
+
+(cl:defun normalize-probabilities (result-list &key (total nil)
+                                   &aux (total (or total
+                                                   (reduce #'+
+                                                           ;; Filter out malformed results (i.e. not
+                                                           ;; a probability-value pair)
+                                                           (remove-if-not #'listp result-list)
+                                                           :key #'second))))
+  "Normalize a list of lists with form (_ PROBABILITY &rest _).
+
+TOTAL is a number representing the total probability mass. This will be
+treated as 1 post-normalization, with the individual probabilities multiplied
+by the same factor.
+If not provided, it defaults to the sum of the probabilities.
+
+Example:
+(normalize-probabilities
+    (all-values-prob
+        (if (a-boolean-prob 3/4)
+            (a-boolean-prob 1/2)
+          (progn (factor-prob 2)
+                 (a-boolean-prob 1/2)))))
+
+=> ((T 3/10) (NIL 3/10) (T 1/5) (NIL 1/5))"
+  (declare (list result-list) (type (or number null) total)
+           (optimize (speed 3)))
+  (mapcar (lambda (result)
+            ;; Generate a copy of each result to avoid
+            ;; mutating the input
+            (let ((new-result (copy-list result)))
+              ;; Divide the probabilities by their sum to normalize
+              (s:callf (rcurry #'/ total)
+                       (second new-result))
+              new-result))
+          result-list))
 
 (defun y-or-n-p
     (&optional (format-string nil format-string?) &rest format-args)
@@ -2793,7 +4106,7 @@ PRINT-VALUES is analogous to the standard top-level user interface in Prolog."
          (unless (y-or-n-p "Do you want another solution?")
            (throw 'succeed value))))))
 
-;;; note: Should have way of having a stream of values.
+;;; NOTE: Should have way of having a stream of values.
 
 (eval-when (:compile-toplevel :load-toplevel :execute) (setf *screamer?* t))
 
@@ -2817,12 +4130,42 @@ PRINT-VALUES is analogous to the standard top-level user interface in Prolog."
   (choice-point (funcall continuation t))
   (funcall continuation nil))
 
-(defvar *fail* (lambda ()
-                 (if *nondeterministic?*
-                     (throw '%fail nil)
-                     (error "Cannot FAIL: no choice-point to backtrack to."))))
+(defun a-boolean-prob (&optional (p 1/2))
+  "Equivalent to \(EITHER-PROB (T p) (NIL (- 1 p))."
+  (assert (<= 0 p 1) nil "`a-boolean-prob' was given ~A, not a valid probability!" p)
+  (if (>= p 1/2)
+      (either-prob-internal (t p) (nil (- 1 p)))
+      (either-prob-internal (nil (- 1 p)) (t p))))
 
-(defun fail ()
+(defvar-compile-time *escape*
+    (lambda (result)
+      (throw '%escape result)))
+
+(defun-compile-time escape (result)
+  "Throws an `%escape' tag. Used to ensure
+forms like `with-failing' also affect
+escapes."
+  (funcall *escape* result))
+
+(defmacro-compile-time when-escaping ((&body escaping-forms) &body body)
+  "Whenever ESCAPE is called during execution of BODY, executes ESCAPING-FORMS
+before unwinding."
+  (let ((old-escape (gensym "ESCAPE")))
+    `(let* ((,old-escape *escape*)
+            (*escape* (lambda (result) ,@escaping-forms (funcall ,old-escape result))))
+       ,@body)))
+
+(defvar-compile-time *fail*
+    (lambda ()
+      (when *screamer-max-failures*
+        (incf *screamer-failures*)
+        (when (> *screamer-failures* *screamer-max-failures*)
+          (escape nil)))
+      (if *nondeterministic-context*
+          (throw '%fail nil)
+          (error "Cannot FAIL: no choice-point to backtrack to."))))
+
+(defun-compile-time fail ()
   "Backtracks to the most recent choice-point.
 
 FAIL is deterministic function and thus it is permissible to reference #'FAIL,
@@ -2833,7 +4176,10 @@ Calling FAIL when there is no choice-point to backtrack to signals an error."
 
 (defmacro-compile-time when-failing ((&body failing-forms) &body body)
   "Whenever FAIL is called during execution of BODY, executes FAILING-FORMS
-before unwinding."
+before unwinding.
+
+Note that this does not catch invocations of ESCAPE. For those, use
+WHEN-ESCAPING."
   (let ((old-fail (gensym "FAIL")))
     `(let* ((,old-fail *fail*)
             (*fail* (lambda () ,@failing-forms (funcall ,old-fail))))
@@ -2886,8 +4232,13 @@ for function."
    "FUNCALL-NONDETERMINISTIC is a nondeterministic function. As such, it~%~
    must be called only from a nondeterministic context."))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline funcall-nondeterministic-nondeterministic)))
 (cl:defun funcall-nondeterministic-nondeterministic
     (continuation function &rest arguments)
+  (declare (optimize (speed 3) (space 3))
+           (function continuation)
+           (type (or function nondeterministic-function variable null) function))
   (let ((function (value-of function)))
     (if (nondeterministic-function? function)
         (apply (nondeterministic-function-function function)
@@ -2918,15 +4269,36 @@ function."
    "APPLY-NONDETERMINISTIC is a nondeterministic function. As such, it must~%~
    be called only from a nondeterministic context."))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline apply-nondeterministic-nondeterministic)))
 (cl:defun apply-nondeterministic-nondeterministic
     (continuation function argument &rest arguments)
+  (declare (optimize (speed 3) (space 3))
+           (function continuation)
+           (type (or function nondeterministic-function variable null) function))
   (let ((function (value-of function)))
     (if (nondeterministic-function? function)
-        ;; note: I don't know how to avoid the consing here.
-        (apply (nondeterministic-function-function function)
-               continuation
-               (apply #'list* (cons argument arguments)))
-        (funcall continuation (apply function argument arguments)))))
+        (apply #'apply (nondeterministic-function-function function)
+               continuation argument arguments)
+        (funcall continuation (apply #'apply function argument arguments)))))
+
+(defun mapcar-nondeterministic-internal (function args)
+  ;; Stop collecting values if an argument list is empty
+  (unless (some #'null args)
+    (cons
+     ;; Call `function' on the current set of arguments
+     (apply-nondeterministic function (mapcar #'car args))
+     ;; Recurse on the remaining arguments
+     (mapcar-nondeterministic-internal function (mapcar #'cdr args)))))
+
+(defun mapcar-nondeterministic (function arg &rest args)
+  (cond
+    ;; Use `mapcar' in deterministic cases for efficiency
+    ;; and reduced stack-utilization
+    ((not (nondeterministic-function? function)) (apply #'mapcar function arg args))
+    ;; Recurse over the elements to nondeterministically
+    ;; generate a result
+    (t (mapcar-nondeterministic-internal function (cons arg args)))))
 
 (cl:defun multiple-value-call-nondeterministic (function-form &rest values-forms)
   "Analogous to the CL:MULTIPLE-VALUE-CALL, except FUNCTION-FORM can evaluate
@@ -2979,7 +4351,7 @@ Screamer's who-calls database."
            *function-record-table*)
   t)
 
-;;; note: These optimized versions of AN-INTEGER, AN-INTEGER-ABOVE,
+;;; NOTE: These optimized versions of AN-INTEGER, AN-INTEGER-ABOVE,
 ;;;       AN-INTEGER-BELOW, AN-INTEGER-BETWEEN and A-MEMBER-OF have different
 ;;;       failure behavior as far as WHEN-FAILING is concerned than the
 ;;;       original purely Screamer versions. This is likely to affect only
@@ -3000,8 +4372,8 @@ Screamer's who-calls database."
    (choice-point-internal (funcall continuation 0))
    (let ((i 1))
      (loop (choice-point-internal (funcall continuation i))
-       (choice-point-internal (funcall continuation (- i)))
-       (incf i)))))
+           (choice-point-internal (funcall continuation (- i)))
+           (incf i)))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (declare-nondeterministic 'an-integer-above))
@@ -3019,7 +4391,7 @@ in increasing direction."
     (choice-point-external
      (let ((i low))
        (loop (choice-point-internal (funcall continuation i))
-         (incf i))))))
+             (incf i))))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (declare-nondeterministic 'an-integer-below))
@@ -3037,7 +4409,7 @@ in decreasing direction."
     (choice-point-external
      (let ((i high))
        (loop (choice-point-internal (funcall continuation i))
-         (decf i))))))
+             (decf i))))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (declare-nondeterministic 'an-integer-between))
@@ -3061,6 +4433,32 @@ integers. Fails if the interval does not contain any integers."
       (funcall continuation high))))
 
 (eval-when (:compile-toplevel :load-toplevel :execute)
+  (declare-nondeterministic 'an-integer-between-prob))
+
+(cl:defun an-integer-between-prob (low high)
+  "Nondeterministically returns an integer in the closed interval [LOW, HIGH].
+The results are returned in ascending order. Both LOW and HIGH must be
+integers. Fails if the interval does not contain any integers."
+  (declare (ignore low high))
+  (screamer-error
+   "AN-INTEGER-BETWEEN-PROB is a nondeterministic function. As such, it must be~%~
+   called only from a nondeterministic context."))
+
+(cl:defun an-integer-between-prob-nondeterministic (continuation low high)
+  (let* ((low (ceiling (value-of low)))
+         (high (floor (value-of high)))
+         (possibilities (max 0 (1+ (- high low))))
+         (prob-avg (if (zerop possibilities) 0 (/ 1 possibilities))))
+    (unless (> low high)
+      (choice-point-external
+       (do ((i low (1+ i))) ((= i high))
+         (choice-point-internal
+          (progn (trail-prob nil (* (current-probability) prob-avg))
+                 (funcall continuation i)))))
+      (progn (trail-prob nil (* (current-probability) prob-avg))
+             (funcall continuation high)))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
   (declare-nondeterministic 'a-member-of))
 
 (cl:defun a-member-of (sequence)
@@ -3073,26 +4471,462 @@ either a list or a vector."
    only from a nondeterministic context."))
 
 (cl:defun a-member-of-nondeterministic (continuation sequence)
-  (let ((sequence (value-of sequence)))
-    (cond
-      ((listp sequence)
-       (unless (null sequence)
-         (choice-point-external
-          (loop (if (null (rest sequence)) (return))
-            (choice-point-internal (funcall continuation (first sequence)))
-            (setf sequence (value-of (rest sequence)))))
-         (funcall continuation (first sequence))))
-      ((vectorp sequence)
-       (let ((n (length sequence)))
-         (unless (zerop n)
-           (let ((n (1- n)))
-             (choice-point-external
-              (dotimes (i n)
-                (choice-point-internal (funcall continuation (aref sequence i)))))
-             (funcall continuation (aref sequence n))))))
-      (t (error "SEQUENCE must be a sequence")))))
+  (serapeum:nest
+   (let* ((sequence (value-of sequence))))
+   (macrolet ((call-continuation (cont inp)
+                `(funcall ,cont ,inp))))
+   (cond
+     ((listp sequence)
+      (if (null sequence)
+          (fail)
+          (progn
+            (choice-point-external
+             (loop (if (null (rest sequence)) (return))
+                   (choice-point-internal (call-continuation continuation (first sequence)))
+                   (setf sequence (value-of (rest sequence)))))
+            (call-continuation continuation (first sequence)))))
+     ((vectorp sequence)
+      (let ((n (length sequence)))
+        (if (zerop n)
+            (fail)
+            (let ((n (1- n)))
+              (choice-point-external
+               (dotimes (i n)
+                 (choice-point-internal (call-continuation continuation (aref sequence i)))))
+              (call-continuation continuation (aref sequence n))))))
+     ((serapeum:sequencep sequence)
+      (let ((n (length sequence)))
+        (if (zerop n)
+            (fail)
+            (let ((n (1- n)))
+              (choice-point-external
+               (dotimes (i n)
+                 (choice-point-internal (call-continuation continuation (elt sequence i)))))
+              (call-continuation continuation (elt sequence n))))))
+     (t (error "SEQUENCE must be a sequence")))))
 
-;;; note: The following two functions work only when Screamer is running under
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declare-nondeterministic 'a-member-of-prob))
+
+(cl:defun a-member-of-prob (sequence)
+  "Nondeterministically returns an element of SEQUENCE. The elements are
+returned in the order that they appear in SEQUENCE."
+  (declare (ignore sequence))
+  (screamer-error
+   "A-MEMBER-OF-PROB is a nondeterministic function. As such, it must be called~%~
+   only from a nondeterministic context."))
+
+(cl:defun a-member-of-prob-nondeterministic (continuation sequence)
+  (serapeum:nest
+   (let* ((sequence (value-of sequence))
+          (seq-count (length sequence))
+          (prob-avg (if (zerop seq-count) 0 (/ 1 seq-count)))))
+   (macrolet ((call-continuation (cont inp)
+                `(progn
+                   (trail-prob nil (* (current-probability) prob-avg))
+                   (funcall ,cont ,inp)))))
+   (cond
+     ((listp sequence)
+      (unless (null sequence)
+        (choice-point-external
+         (loop (if (null (rest sequence)) (return))
+               (choice-point-internal (call-continuation continuation (first sequence)))
+               (setf sequence (value-of (rest sequence)))))
+        (call-continuation continuation (first sequence))))
+     ((vectorp sequence)
+      (let ((n (length sequence)))
+        (unless (zerop n)
+          (let ((n (1- n)))
+            (choice-point-external
+             (dotimes (i n)
+               (choice-point-internal (call-continuation continuation (aref sequence i)))))
+            (call-continuation continuation (aref sequence n))))))
+     ((serapeum:sequencep sequence)
+      (let ((n (length sequence)))
+        (unless (zerop n)
+          (let ((n (1- n)))
+            (choice-point-external
+             (dotimes (i n)
+               (choice-point-internal (call-continuation continuation (elt sequence i)))))
+            (call-continuation continuation (aref sequence n))))))
+     (t (error "SEQUENCE must be a sequence")))))
+
+(cl:defun collection-to-sequence (coll)
+  "Converts various collection types to sequences"
+  (etypecase coll
+    (sequence coll)
+    (array
+     (serapeum:with-collector (collect)
+       (dotimes (i (array-total-size coll))
+         (collect (row-major-aref coll i)))))
+    (hash-table (hash-table-keys coll))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declare-nondeterministic 'an-element-of))
+
+(cl:defun an-element-of (collection)
+  "Nondeterministically returns an element of COLLECTION. The elements are
+returned in the order that they appear in COLLECTION.
+
+If COLLECTION is a sequence, this is equivalent to A-MEMBER-OF.
+If COLLECTION is a multidimensional array, the elements are selected in
+row-major order.
+If COLLECTION is a hash-table, the keys are derived via `alxandria:hash-table-keys'.
+Note that this may not maintain key order."
+  (declare (ignore collection))
+  (screamer-error
+   "AN-ELEMENT-OF is a nondeterministic function. As such, it must be called~%~
+   only from a nondeterministic context."))
+
+(cl:defun an-element-of-nondeterministic (continuation collection
+                                          &aux (collection (value-of collection)))
+  (a-member-of-nondeterministic continuation (collection-to-sequence collection)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declare-nondeterministic 'sample))
+
+(cl:defun sample (source &key count (stop nil stop-supplied) (test 'eql))
+  "Continuously samples random values from SOURCE.
+
+If SOURCE is a list, it is a plist where the keys are possible
+return values and the values are the probabilities of each
+value. Values will be normalized to sum to one, i.e.
+'((hi 3) (bye 7)) gives 0.3 probability to hi and 0.7 to bye.
+
+If SOURCE is a function, it will be called to return a 2-member
+list with the first element being the value and the second being
+a number between 0 and 1 representing its probability.
+
+If COUNT is nil, only a single value will be sampled per attempt.
+If it is a non-negative integer, then a list of samples will be
+returned. In this case samples are treated as probabilistically
+independent, i.e. the chance of the returned list is the product
+of the chance of each sample taken.
+
+NOTE: Execution will NOT backtrack past a SAMPLE statement!
+Ensure you limit the number of values you request, and do not
+expect choice points before a sample to be backtracked to!
+
+If you want to use SAMPLE inside a larger nondeterministic
+block, it may be useful to wrap it in its own ALL-VALUES,
+ALL-VALUES-PROB, N-VALUES, N-VALUES-PROB, ONE-VALUE, or
+similar form."
+  (declare (ignore source count stop stop-supplied test))
+  (screamer-error
+   "SAMPLE is a nondeterministic function. As such, it must be~%~
+   called only from a nondeterministic context."))
+
+(cl:defun sample-nondeterministic (continuation source &key count (stop nil stop-supplied) (test 'eql))
+  (declare (function continuation) (type (or (integer 0) null) count))
+  (s:nest
+   (flet ((normalize (d psum)
+            (declare (number psum))
+            ;; Normalize a list-distribution given the sum
+            ;; of the probabilities
+            (mapcar (lambda (c)
+                      (list (first c)
+                            (/ (second c)
+                               psum)))
+                    d))))
+   ;; Normalize the input distribution if its a plist
+   (let ((source (typecase source
+                   ((or function nondeterministic-function null) source)
+                   (cons
+                    (normalize source
+                               (reduce #'+ source
+                                       :key #'second)))))))
+   ;; Get an individual sample from a distribution
+   ;; Returns a list of the value and the probability
+   (flet ((sample-internal (source)
+            (typecase source
+              ((or function nondeterministic-function)
+               (let* ((ret nil) (local-cont (lambda (inp) (push inp ret))))
+                 (catch '%fail
+                   (funcall-nondeterministic-nondeterministic local-cont source))
+                 ;; Fail unless we have some outputs
+                 (unless ret (fail))
+                 ;; FIXME: Need to figure out how to use all values in ret so that
+                 ;; we can use nondeterministic `source' functions in `sample'
+                 (nreverse ret)))
+              (list
+               (let* ((probs (mapcar #'second source))
+                      (selection (random 1.0))
+                      (index (iter:iter
+                               (iter:with sum = 0)
+                               (iter:for i from 0)
+                               ;; Note: probabilities must be normalized
+                               (iter:for p in probs)
+                               (incf sum p)
+                               ;; Stop when we pass the random selection
+                               (iter:while (< sum selection))
+                               ;; Return the current index
+                               (iter:finally (return i)))))
+                 (list probs)
+                 ;; Return a 1-element list to match the format of
+                 ;; function `source's
+                 (list (nth index source))))))
+          (check-stop (val) (and stop-supplied (funcall test val stop))))
+     (declare (inline sample-internal check-stop)))
+   (block screamer-sample-block)
+   ;; Syntax sugar for updating probabilities and calling CONTINUATION
+   (macrolet ((call-continuation (cont inp)
+                `(progn
+                   (when (check-stop ,inp) (return-from screamer-sample-block))
+                   (trail-prob nil (* (current-probability)
+                                      (second ,inp)))
+                   (funcall ,cont (first ,inp))))))
+   ;; FIXME: Need to fix both paths to deal with `sample-internal'
+   ;; providing multple possible values
+   ;; NOTE: Maybe make count recursive instead? And then
+   ;; call continuation at the end when count is 0?
+   (typecase count
+     ;; When count is provided
+     (non-negative-integer
+      (s:nest
+       (choice-point-external)
+       (loop)
+       ;; Keep sampling with every loop iteration
+       (choice-point-internal)
+       ;; Get the list of values and multiply their probabilities together
+       (let ((ret (iter:iter (iter:for i below count)
+                    (iter:for (s sp) = (first (sample-internal source)))
+                    (iter:collect s into members)
+                    (iter:multiply sp into prob)
+                    (iter:finally (return (list members prob)))))))
+       ;; Call the continuation with the given values
+       (call-continuation continuation)
+       ret))
+     ;; When count is absent
+     (null
+      (s:nest
+       (choice-point-external)
+       (loop)
+       (choice-point-internal)
+       (let ((ret (first (sample-internal source)))))
+       (call-continuation continuation)
+       ret)))))
+
+(defun sample-once (source &key count)
+  "Like `sample', but does not create a choice point, meaning it is
+not backtracked to and does not block backtracking to earlier choice
+points."
+  (let ((result (first (n-values-prob (1) (sample source :count count)))))
+    (unless result (fail))
+    (factor-prob (second result))
+    (first result)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declare-nondeterministic 'sample-optimizing))
+
+;; FIXME: This is similar to `best-value', and designing the correct semantics
+;; is more complicated than I initially gave it credit for
+(cl:defun sample-optimizing (source &key (stop nil stop-supplied) (test 'eql))
+  "EXPERIMENTAL
+Continuously samples values from SOURCE.
+
+SOURCE must be a function which takes as input a list of prior outputs
+from the next enclosing `-VALUES' or `-VALUES-PROB' form (i.e. the current
+value of `screamer::*screamer-results*'). This may be `nil'. Note that
+this means the input will be different in probabilistic vs non-probabilistic
+forms, as the former collect lists of values and corresponding probabilities.
+
+Every time this choice point is encountered, SAMPLE will be called and
+its result will be interpreted as a list of possible outputs, represented
+as 2-element lists of a value and a probability. For each possible output,
+the value will be used as a potential output of this form, and the
+probability will modify the value of `current-probability'. The probabilities
+should be numbers between 0 and 1. If an element of the output of SAMPLE is
+not a list, then it will be wrapped in a list with probability element 1.
+
+If STOP is explicitly provided as an argument, each output of SAMPLE will
+be checked against STOP using TEST (i.e. (funcall test sample stop)). If
+the output of this is non-`nil', this form will `fail' rather than giving
+an output."
+  (declare (ignore source stop stop-supplied test))
+  (screamer-error
+   "SAMPLE-OPTIMIZING is a nondeterministic function. As such, it must be~%~
+   called only from a nondeterministic context."))
+
+(cl:defun sample-optimizing-nondeterministic (continuation source &key (stop nil stop-supplied) (test 'eql))
+  (s:nest
+   (flet ((ensure-prob-list (e)
+            (typecase e
+              (list e)
+              (t (list e 1)))))
+     (declare (inline ensure-prob-list)))
+   (flet ((sample-internal ()
+            ;; (print "sample-start")
+            ;; (format t "~%current results: ~A" *screamer-results*)
+            (let ((ans (s:nest
+                        (mapcar #'ensure-prob-list)
+                        (funcall source *screamer-results*))))
+              ;; (format t "~%output of sample: ~A" ans)
+              ans))
+          (check-stop (val) (and stop-supplied (funcall test val stop))))
+     (declare (inline sample-internal check-stop)))
+   (macrolet ((call-continuation (cont inp)
+                (with-gensyms (val)
+                  `(let ((,val ,inp))
+                     ;; (print ,val)
+                     (trail-prob nil (* (current-probability)
+                                        (second ,val)))
+                     (funcall ,cont (first ,val)))))))
+   (choice-point-external)
+   (block sample-optimizing-block)
+   (iter:iter
+     (iter:for possibilities = (sample-internal))
+     (iter:while possibilities))
+   (iter:iter (iter:for poss in possibilities))
+   (if (check-stop poss) (return-from sample-optimizing-block))
+   (choice-point-internal)
+   (call-continuation continuation poss)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declare-nondeterministic 'state-transition))
+
+(cl:defun state-transition (state-machine current-state &optional (times 1))
+  "Transitions from the current state to all possible next states.
+
+STATE-MACHINE may be an alist with keys being states and values being
+plists of state-probability pairs of the transition states.
+
+STATE-MACHINE may instead be a single-argument function which takes a state
+as input and returns a plist of state-probability pairs of the transition states.
+
+These transition probabilities must be positive numbers summing to 1 for each
+state (measured per `SCREAMER::ROUGHLY-='). If STATE-MACHINE is an alist this
+will be verified. If it is a function, then the user is expected to assure this
+condition.
+
+When STATE-MACHINE is an alist, note that you can transition to a state which
+was not specified in the alist, in which case it will be treated as a node with
+no successors.
+
+TIMES must be a non-negative integer."
+  (declare (ignore state-machine current-state times))
+  (screamer-error
+   "STATE-TRANSITION is a nondeterministic function. As such, it must be~%~
+   called only from a nondeterministic context."))
+
+(cl:defun state-transition-nondeterministic
+    (continuation state-machine current-state &optional (times 1))
+  (assert (typep times 'non-negative-integer))
+  (serapeum:nest
+   (let* ((alist-machine (typecase state-machine (cons t)))
+          (test (or (and alist-machine
+                         (cond ((every (compose (rcurry #'typep 'symbol)
+                                                #'first)
+                                       state-machine)
+                                'eq)
+                               ((every (compose (rcurry #'typep '(or symbol character))
+                                                #'first)
+                                       state-machine)
+                                'eql)
+                               ((every (compose (rcurry #'typep 'number)
+                                                #'first)
+                                       state-machine)
+                                ;; Note: not using '= because there might be unlisted
+                                ;; states with non-numeric values
+                                ;; Example: '((nil (nil 0.99) (t 0.01)))
+                                'eq)))
+                    'equal))))
+   (labels ((get-state (state machine)
+              (typecase machine
+                (list
+                 (or (assoc state machine :test test)
+                     ;; If not found, loop to the same state
+                     (list state (list state 1))))
+                (function
+                 (cons state (funcall machine state)))))))
+   ;; For alist state-machines, fail unless all transition-probability sets sum to 1
+   (if (and alist-machine
+            (some (s:nest
+                   (lambda (state-spec))
+                   (let* ((transitions (rest state-spec))
+                          (prob-sum (reduce (lambda (a b)
+                                              (+ (second b) a))
+                                            transitions
+                                            :initial-value 0))))
+                   (or (emptyp transitions)
+                       (not (roughly-= prob-sum 1))
+                       (not (every (compose (curry #'<= 0)
+                                            #'second)
+                                   transitions))))
+                  state-machine))
+       (fail))
+
+   (let ((recursion-check-interval (s:nest
+                                    (ash 16)
+                                    (max 1)
+                                    (integer-length)
+                                    (float-precision *numeric-bounds-collapse-threshold*)))))
+   (labels ((recurse-transitions (start &optional (n 1))
+              ;; Get the starting probability distribution
+              (let ((state-probs (list (list start 1)))
+                    ;; Track the next probability distribution
+                    (new-probs nil))
+                (s:nest
+                 ;; Allow short-circuiting if transitions have stabilized.
+                 (block short-circuit)
+                 ;; Gets the probabilities in a distribution
+                 ;; so we can increment them
+                 (labels ((get-new-prob (state)
+                            (or (assoc state new-probs :test test)
+                                (let ((c (list state 0)))
+                                  (push c new-probs)
+                                  c)))))
+
+                 ;; Recurse over the state machine n times
+                 (iter:iter (iter:for i from 1 to n)
+                   (setf new-probs nil))
+
+                 (progn
+                   ;; Iterate over currently-possible states
+                   (iter:iter (iter:for (s p) in state-probs)
+                     (iter:for s-spec = (get-state s state-machine))
+
+                     ;; Get the follow-up states and each of their odds
+                     (iter:for s-trans = (cdr s-spec))
+
+                     (iter:iterate (iter:for (targ targ-p) in s-trans)
+                       ;; Get the currently-tracked probability for the target
+                       (iter:for targ-new-prob = (get-new-prob targ))
+                       ;; Increment the probability by the current probability
+                       ;; times the odds of the transition
+                       (incf (second targ-new-prob) (* p targ-p))))
+
+                   ;; If the state machine stabilizes, return early
+                   ;; NOTE: We don't do this for function machines,
+                   ;; as we don't know what latent variables are involved
+                   ;; in generating the function output.
+                   (when (and alist-machine
+                              (zerop (mod i recursion-check-interval))
+                              (equal state-probs new-probs))
+                     (mapc #'list state-probs)
+                     (list state-probs)
+                     (setf state-probs new-probs)
+                     (return-from short-circuit))
+
+                   ;; Replace the old probability state with the new one
+                   (mapc #'list state-probs)
+                   (list state-probs)
+                   (setf state-probs new-probs)))
+
+                ;; Return the state probabilities after everything
+                state-probs))))
+   (let* ((transitions (recurse-transitions current-state
+                                            times))
+          (transitions (sort transitions #'> :key #'second))))
+
+   ;; Implement choice point over final set of possible states
+   (choice-point-external)
+   (dolist (next transitions))
+   (choice-point-internal)
+   (progn (trail-prob nil (* (current-probability) (second next)))
+          (funcall continuation (first next)))))
+
+
+;;; NOTE: The following two functions work only when Screamer is running under
 ;;;       ILisp/GNUEmacs with iscream.el loaded.
 
 (defun emacs-eval (expression)
@@ -3119,115 +4953,115 @@ output to Emacs, which will be deleted when the current choice is unwound."
 
 ;;; Constraints
 
-(defvar *name* 0 "The counter for anonymous names.")
-
 (defvar *minimum-shrink-ratio* 1e-2
   "Ignore propagations which reduce the range of a variable by less than this
 ratio.")
-
-(defvar *maximum-discretization-range* 20
-  "Discretize integer variables whose range is not greater than this number.
-Discretize all integer variables if NIL. Must be an integer or NIL.")
 
 (defvar *strategy* :gfc
   "Strategy to use for FUNCALLV and APPLYV. Either :GFC for Generalized
 Forward Checking, or :AC for Arc Consistency. Default is :GFC.")
 
-;;; note: Enable this to use CLOS instead of DEFSTRUCT for variables.
-#+(or)
-(eval-when (:compile-toplevel :load-toplevel :execute)
-  (pushnew :screamer-clos *features* :test #'eq))
 
-#-screamer-clos
-(defstruct-compile-time (variable (:print-function print-variable)
-                                  (:predicate variable?)
-                                  (:constructor make-variable-internal))
-  name
-  (noticers nil)
-  (enumerated-domain t)
-  (enumerated-antidomain nil)
-  value
-  (possibly-integer? t)
-  (possibly-noninteger-real? t)
-  (possibly-nonreal-number? t)
-  (possibly-boolean? t)
-  (possibly-nonboolean-nonnumber? t)
-  (lower-bound nil)
-  (upper-bound nil))
-
-#+screamer-clos
-(defclass variable ()
-  ((name :accessor variable-name :initarg :name)
-   (noticers :accessor variable-noticers :initform nil)
-   (enumerated-domain :accessor variable-enumerated-domain :initform t)
-   (enumerated-antidomain :accessor variable-enumerated-antidomain
-                          :initform nil)
-   (value :accessor variable-value)
-   (possibly-integer? :accessor variable-possibly-integer? :initform t)
-   (possibly-noninteger-real? :accessor variable-possibly-noninteger-real?
-                              :initform t)
-   (possibly-nonreal-number? :accessor variable-possibly-nonreal-number?
-                             :initform t)
-   (possibly-boolean? :accessor variable-possibly-boolean? :initform t)
-   (possibly-nonboolean-nonnumber?
-    :accessor variable-possibly-nonboolean-nonnumber?
-    :initform t)
-   (lower-bound :accessor variable-lower-bound :initform nil)
-   (upper-bound :accessor variable-upper-bound :initform nil)))
-
-#+screamer-clos
-(defmethod print-object ((variable variable) stream)
-  (print-variable variable stream nil))
-
-#+screamer-clos
-(defun-compile-time variable? (thing) (typep thing 'variable))
-
-(defun integers-between (low high)
-  (cond ((and (typep low 'fixnum) (typep high 'fixnum))
-         ;; KLUDGE: Don't change this to a LOOP, since in some implementations
-         ;; (eg. Lispworks) non-trivial LOOP generates MACROLETs that can't be
-         ;; supported by WALK.
-         (do ((result nil)
-              (i low (1+ i)))
-             ((> i high) (nreverse result))
-           (declare (type fixnum i))
-           (push i result)))
-        (t
-         ;; KLUDGE: As above.
-         (do ((result nil)
-              (i low (1+ i)))
-             ((> i high) (nreverse result))
-           (push i result)))))
-
-(defun booleanp (x)
-  "Returns true iff X is T or NIL."
-  (typep x 'boolean))
-
-(defun infinity-min (x y) (and x y (min x y)))
-
-(defun infinity-max (x y) (and x y (max x y)))
-
-(defun infinity-+ (x y) (and x y (+ x y)))
-
-(defun infinity-- (x y) (and x y (- x y)))
-
-(defun infinity-* (x y) (and x y (* x y)))
-
-(defun contains-variables? (x)
+(cl:defun contains-variables? (x)
+  (declare (optimize (speed 3) (space 3)))
   (typecase x
     (cons (or (contains-variables? (car x)) (contains-variables? (cdr x))))
+    (vector (some #'contains-variables? x))
     (variable t)
     (otherwise nil)))
 
-(defun eliminate-variables (x)
+(cl:defun eliminate-variables (x)
+  (declare (optimize (speed 3) (space 3)))
   (if (contains-variables? x)
-      (if (consp x)
-          (cons (eliminate-variables (car x)) (eliminate-variables (cdr x)))
-          (eliminate-variables (variable-value x)))
+      (typecase x
+        (cons (cons (eliminate-variables (car x)) (eliminate-variables (cdr x))))
+        (vector (map 'vector #'eliminate-variables x))
+        (t (eliminate-variables (value-of x))))
       x))
 
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline variable-integer?)))
+(cl:defun variable-integer? (x)
+  (and (not (variable-possibly-boolean? x))
+       (not (variable-possibly-nonboolean-nonnumber? x))
+       (not (variable-possibly-nonreal-number? x))
+       (not (variable-possibly-noninteger-real? x))
+       (variable-possibly-integer? x)))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline variable-noninteger?)))
+(cl:defun variable-noninteger? (x)
+  (and (or (variable-possibly-boolean? x)
+           (variable-possibly-nonboolean-nonnumber? x)
+           (variable-possibly-nonreal-number? x)
+           (variable-possibly-noninteger-real? x))
+       (not (variable-possibly-integer? x))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline variable-real?)))
+(cl:defun variable-real? (x)
+  (and (not (variable-possibly-boolean? x))
+       (not (variable-possibly-nonboolean-nonnumber? x))
+       (not (variable-possibly-nonreal-number? x))
+       (or (variable-possibly-noninteger-real? x)
+           (variable-possibly-integer? x))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline variable-nonreal?)))
+(cl:defun variable-nonreal? (x)
+  (and (or (variable-possibly-boolean? x)
+           (variable-possibly-nonboolean-nonnumber? x)
+           (variable-possibly-nonreal-number? x))
+       (not (variable-possibly-noninteger-real? x))
+       (not (variable-possibly-integer? x))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline variable-number?)))
+(cl:defun variable-number? (x)
+  (and (not (variable-possibly-boolean? x))
+       (not (variable-possibly-nonboolean-nonnumber? x))
+       (or (variable-possibly-nonreal-number? x)
+           (variable-possibly-noninteger-real? x)
+           (variable-possibly-integer? x))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline variable-nonnumber?)))
+(cl:defun variable-nonnumber? (x)
+  (and (or (variable-possibly-boolean? x)
+           (variable-possibly-nonboolean-nonnumber? x))
+       (not (variable-possibly-nonreal-number? x))
+       (not (variable-possibly-noninteger-real? x))
+       (not (variable-possibly-integer? x))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline variable-boolean?)))
+(cl:defun variable-boolean? (x)
+  (and (variable-possibly-boolean? x)
+       (not (variable-possibly-nonboolean-nonnumber? x))
+       (not (variable-possibly-nonreal-number? x))
+       (not (variable-possibly-noninteger-real? x))
+       (not (variable-possibly-integer? x))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline variable-nonboolean?)))
+(cl:defun variable-nonboolean? (x)
+  (and (not (variable-possibly-boolean? x))
+       (or (variable-possibly-nonboolean-nonnumber? x)
+           (variable-possibly-nonreal-number? x)
+           (variable-possibly-noninteger-real? x)
+           (variable-possibly-integer? x))))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline variable-true?)))
+(cl:defun variable-true? (x) (eq (variable-value x) t))
+
+(eval-when (:compile-toplevel :load-toplevel :execute)
+  (declaim (inline variable-false?)))
+(cl:defun variable-false? (x) (null (variable-value x)))
+
 (defun print-variable (x stream print-level)
-  (declare (ignore print-level))
+  (declare (ignore print-level)
+           (stream stream))
   (let ((x (value-of x)))
     (cond
       ((variable? x)
@@ -3266,95 +5100,6 @@ Forward Checking, or :AC for Arc Consistency. Default is :GFC.")
        (format stream "]"))
       (t (format stream "~S" x)))))
 
-(defun make-variable (&optional (name nil name?))
-  "Creates and returns a new variable. Variables are assigned a name
-which is only used to identify the variable when it is printed. If the
-parameter NAME is given then it is assigned as the name of the
-variable. Otherwise, a unique name is assigned. The parameter NAME can
-be any Lisp object."
-  (let ((variable
-         #-screamer-clos
-          (make-variable-internal :name (if name? name (incf *name*)))
-          #+screamer-clos
-          (make-instance 'variable :name (if name? name (incf *name*)))))
-    (setf (variable-value variable) variable)
-    variable))
-
-(defun variable-integer? (x)
-  (and (not (variable-possibly-boolean? x))
-       (not (variable-possibly-nonboolean-nonnumber? x))
-       (not (variable-possibly-nonreal-number? x))
-       (not (variable-possibly-noninteger-real? x))
-       (variable-possibly-integer? x)))
-
-(defun variable-noninteger? (x)
-  (and (or (variable-possibly-boolean? x)
-           (variable-possibly-nonboolean-nonnumber? x)
-           (variable-possibly-nonreal-number? x)
-           (variable-possibly-noninteger-real? x))
-       (not (variable-possibly-integer? x))))
-
-(defun variable-real? (x)
-  (and (not (variable-possibly-boolean? x))
-       (not (variable-possibly-nonboolean-nonnumber? x))
-       (not (variable-possibly-nonreal-number? x))
-       (or (variable-possibly-noninteger-real? x)
-           (variable-possibly-integer? x))))
-
-(defun variable-nonreal? (x)
-  (and (or (variable-possibly-boolean? x)
-           (variable-possibly-nonboolean-nonnumber? x)
-           (variable-possibly-nonreal-number? x))
-       (not (variable-possibly-noninteger-real? x))
-       (not (variable-possibly-integer? x))))
-
-(defun variable-number? (x)
-  (and (not (variable-possibly-boolean? x))
-       (not (variable-possibly-nonboolean-nonnumber? x))
-       (or (variable-possibly-nonreal-number? x)
-           (variable-possibly-noninteger-real? x)
-           (variable-possibly-integer? x))))
-
-(defun variable-nonnumber? (x)
-  (and (or (variable-possibly-boolean? x)
-           (variable-possibly-nonboolean-nonnumber? x))
-       (not (variable-possibly-nonreal-number? x))
-       (not (variable-possibly-noninteger-real? x))
-       (not (variable-possibly-integer? x))))
-
-(defun variable-boolean? (x)
-  (and (variable-possibly-boolean? x)
-       (not (variable-possibly-nonboolean-nonnumber? x))
-       (not (variable-possibly-nonreal-number? x))
-       (not (variable-possibly-noninteger-real? x))
-       (not (variable-possibly-integer? x))))
-
-(defun variable-nonboolean? (x)
-  (and (not (variable-possibly-boolean? x))
-       (or (variable-possibly-nonboolean-nonnumber? x)
-           (variable-possibly-nonreal-number? x)
-           (variable-possibly-noninteger-real? x)
-           (variable-possibly-integer? x))))
-
-(defun variable-true? (x) (eq (variable-value x) t))
-
-(defun variable-false? (x) (null (variable-value x)))
-
-(defun value-of (x)
-  "Returns X if X is not a variable. If X is a variable then VALUE-OF
-dereferences X and returns the dereferenced value. If X is bound then
-the value returned will not be a variable. If X is unbound then the
-value returned will be a variable which may be X itself or another
-variable which is shared with X."
-  (tagbody
-   loop
-     (if (or (not (variable? x))
-             #+screamer-clos (not (slot-boundp x 'value))
-             (eq (variable-value x) x))
-         (return-from value-of x))
-     (setf x (variable-value x))
-     (go loop)))
-
 (defun variablize (x)
   (if (variable? x)
       (tagbody
@@ -3366,13 +5111,23 @@ variable which is shared with X."
          (go loop))
       (let ((y (make-variable))) (restrict-value! y x) y)))
 
-(defun bound? (x)
+(cl:defun bound? (x)
   "Returns T if X is not a variable or if X is a bound variable. Otherwise
 returns NIL. BOUND? is analogous to the extra-logical predicates `var' and
 `nonvar' typically available in Prolog."
   (not (variable? (value-of x))))
 
-(defun ground? (x)
+(cl:defun bounded? (x)
+  "Returns true if there are finite possible values for X."
+  (or (bound? x)
+      (or (variable-boolean? x)
+          (not (serapeum:in (variable-enumerated-domain x) t nil))
+          (and
+           (variable-integer? x)
+           (variable-lower-bound x)
+           (variable-upper-bound x)))))
+
+(cl:defun ground? (x)
   "The primitive GROUND? is an extension of the primitive BOUND? which
 can recursively determine whether an entire aggregate object is
 bound. Returns T if X is bound and either the value of X is atomic or
@@ -3381,44 +5136,99 @@ a CONS tree where all atoms are bound.
 Otherwise returns nil."
   (let ((x (value-of x)))
     (and (not (variable? x))
-         (or (not (consp x)) (and (ground? (car x)) (ground? (cdr x)))))))
+         (or (not (consp x))
+             (and (ground? (car x))
+                  (ground? (cdr x)))))))
+
+(cl:defun grounded? (x)
+  "Similar to GROUND?, but extending BOUNDED? instead of BOUND?
+NOTE: This may not work correctly on variables whose enumerated
+domain includes structures that themselves contain variables."
+  (and (bounded? x)
+       (or (not (consp x))
+           (and (grounded? (car x))
+                (grounded? (cdr x))))))
 
 (defun apply-substitution (x)
-  "If X is a CONS, or a variable whose value is a CONS, returns
-a freshly consed copy of the tree with all variables dereferenced.
+  "If X is a SEQUENCE or HASH-TABLE, returns a freshly consed
+copy of the tree with all variables dereferenced.
 Otherwise returns the value of X."
   (let ((x (value-of x)))
-    (if (consp x)
-        (cons (apply-substitution (car x)) (apply-substitution (cdr x)))
-        x)))
+    (etypecase x
+      (cons (if (null (cdr (last x)))
+                ;; If terminates with nil (ie normal list)
+                ;; use mapcar to not consume stack
+                (mapcar #'apply-substitution x)
+                ;; Otherwise recurse on the car and cdr
+                (cons (apply-substitution (car x))
+                      (apply-substitution (cdr x)))))
+      (string x)
+      (simple-vector (map 'vector #'apply-substitution x))
+      (sequence (let ((copy (copy-seq x)))
+                  (dotimes (idx (length x))
+                    (setf (elt copy idx)
+                          (apply-substitution (elt x idx))))
+                  copy))
+      (array (let ((arr (copy-array x)))
+               (dotimes (idx (array-total-size arr))
+                 (setf (row-major-aref arr idx)
+                       (apply-substitution (row-major-aref arr idx))))
+               arr))
+      (hash-table
+       (let ((x (copy-hash-table x)))
+         (maphash (lambda (k v) (setf (gethash k x) (apply-substitution v))) x)
+         x))
+      (t x))))
 
-(defun occurs-in? (x value)
-  ;; note: X must be a variable such that (EQ X (VALUE-OF X)).
-  ;; note: Will loop if VALUE is circular.
+(cl:defun occurs-in? (x value)
+  ;; NOTE: X must be a variable such that (EQ X (VALUE-OF X)).
+  ;; NOTE: Will loop if VALUE is circular.
   (cond
     ((eq x value) t)
     ((and (variable? value) (not (eq value (variable-value value))))
      (occurs-in? x (variable-value value)))
     ((consp value) (or (occurs-in? x (car value)) (occurs-in? x (cdr value))))
+    ((s:sequencep value) (some (curry #'occurs-in? x) value))
+    ((arrayp value) (block occurs-in
+                      (dotimes (idx (array-total-size value))
+                        (when (occurs-in? x (row-major-aref value idx))
+                          (return-from occurs-in t)))))
+    ((hash-table-p value) (occurs-in? x (hash-table-values value)))
     (t nil)))
 
-(defun attach-noticer!-internal (noticer x)
-  ;; note: Will loop if X is circular.
-  (typecase x
-    (cons (attach-noticer!-internal noticer (car x))
-          (attach-noticer!-internal noticer (cdr x)))
-    (variable (if (eq x (variable-value x))
-                  ;; note: I can't remember why this check for duplication is
-                  ;;       here.
-                  (unless (member noticer (variable-noticers x) :test #'eq)
-                    ;; note: This can't be a PUSH because of the Lucid screw.
-                    (local (setf (variable-noticers x)
-                                 (cons noticer (variable-noticers x)))))
-                  (attach-noticer!-internal noticer (variable-value x))))))
+(defun attach-dependencies!-internal (dependencies x)
+  (when (variable? x)
+    (dolist (dep dependencies)
+      (if (eql dep x)
+          (screamer-error "~A cannot depend on itself!" x)
+          (when (variable? dep)
+            (pushnew dep (variable-dependencies x)))))))
 
-(defun attach-noticer! (noticer x)
-  (attach-noticer!-internal noticer x)
-  (funcall noticer))
+(defun attach-noticer!-internal (noticer x)
+  ;; NOTE: Will loop if X is circular.
+  (s:nest
+   (typecase x
+     (cons
+      (attach-noticer!-internal noticer (car x))
+      (attach-noticer!-internal noticer (cdr x))))
+   (variable)
+   (if (eq x (variable-value x))
+       ;; NOTE: I can't remember why this check for duplication is
+       ;;       here.
+       (unless (noticer-member noticer x)
+         ;; NOTE: This can't be a PUSH because of the Lucid screw.
+         (local (setf (variable-noticers x)
+                      (cons noticer (variable-noticers x)))))
+       (attach-noticer!-internal noticer (variable-value x)))))
+
+(defun attach-noticer! (noticer x &key dependencies)
+  ;; Track dependency variables if provided
+  (when dependencies
+    (attach-dependencies!-internal dependencies x))
+
+  (when noticer
+    (attach-noticer!-internal noticer x)
+    (funcall noticer)))
 
 (defun run-noticers (x)
   (dolist (noticer (variable-noticers x)) (funcall noticer)))
@@ -3426,7 +5236,7 @@ Otherwise returns the value of X."
 ;;; Restrictions
 
 (defun restrict-integer! (x)
-  ;; note: X must be a variable.
+  ;; NOTE: X must be a variable.
   (unless (variable-possibly-integer? x) (fail))
   (if (or (eq (variable-value x) x) (not (variable? (variable-value x))))
       (let ((run? nil))
@@ -3472,14 +5282,14 @@ Otherwise returns the value of X."
                          (variable-lower-bound x)
                          (variable-upper-bound x)))))
                 ((not (every #'integerp (variable-enumerated-domain x)))
-                 ;; note: Could do less consing if had LOCAL DELETE-IF.
+                 ;; NOTE: Could do less consing if had LOCAL DELETE-IF.
                  ;;       This would also allow checking list only once.
                  (set-enumerated-domain!
                   x (remove-if-not #'integerp (variable-enumerated-domain x)))))
           (run-noticers x)))))
 
 (defun restrict-noninteger! (x)
-  ;; note: X must be a variable.
+  ;; NOTE: X must be a variable.
   (unless (or (variable-possibly-noninteger-real? x)
               (variable-possibly-nonreal-number? x)
               (variable-possibly-boolean? x)
@@ -3490,14 +5300,14 @@ Otherwise returns the value of X."
     (local (setf (variable-possibly-integer? x) nil))
     (if (and (not (eq (variable-enumerated-domain x) t))
              (some #'integerp (variable-enumerated-domain x)))
-        ;; note: Could do less consing if had LOCAL DELETE-IF.
+        ;; NOTE: Could do less consing if had LOCAL DELETE-IF.
         ;;       This would also allow checking list only once.
         (set-enumerated-domain!
          x (remove-if #'integerp (variable-enumerated-domain x))))
     (run-noticers x)))
 
 (defun restrict-real! (x)
-  ;; note: X must be a variable.
+  ;; NOTE: X must be a variable.
   (unless (or (variable-possibly-integer? x)
               (variable-possibly-noninteger-real? x))
     (fail))
@@ -3515,14 +5325,14 @@ Otherwise returns the value of X."
         (when run?
           (if (and (not (eq (variable-enumerated-domain x) t))
                    (not (every #'realp (variable-enumerated-domain x))))
-              ;; note: Could do less consing if had LOCAL DELETE-IF.
+              ;; NOTE: Could do less consing if had LOCAL DELETE-IF.
               ;;       This would also allow checking list only once.
               (set-enumerated-domain!
                x (remove-if-not #'realp (variable-enumerated-domain x))))
           (run-noticers x)))))
 
 (defun restrict-nonreal! (x)
-  ;; note: X must be a variable.
+  ;; NOTE: X must be a variable.
   (unless (or (variable-possibly-nonreal-number? x)
               (variable-possibly-boolean? x)
               (variable-possibly-nonboolean-nonnumber? x))
@@ -3538,14 +5348,14 @@ Otherwise returns the value of X."
         (when run?
           (if (and (not (eq (variable-enumerated-domain x) t))
                    (some #'realp (variable-enumerated-domain x)))
-              ;; note: Could do less consing if had LOCAL DELETE-IF.
+              ;; NOTE: Could do less consing if had LOCAL DELETE-IF.
               ;;       This would also allow checking list only once.
               (set-enumerated-domain!
                x (remove-if #'realp (variable-enumerated-domain x))))
           (run-noticers x)))))
 
 (defun restrict-number! (x)
-  ;; note: X must be a variable.
+  ;; NOTE: X must be a variable.
   (unless (or (variable-possibly-integer? x)
               (variable-possibly-noninteger-real? x)
               (variable-possibly-nonreal-number? x))
@@ -3561,14 +5371,14 @@ Otherwise returns the value of X."
         (when run?
           (if (and (not (eq (variable-enumerated-domain x) t))
                    (not (every #'numberp (variable-enumerated-domain x))))
-              ;; note: Could do less consing if had LOCAL DELETE-IF.
+              ;; NOTE: Could do less consing if had LOCAL DELETE-IF.
               ;;       This would also allow checking list only once.
               (set-enumerated-domain!
                x (remove-if-not #'numberp (variable-enumerated-domain x))))
           (run-noticers x)))))
 
 (defun restrict-nonnumber! (x)
-  ;; note: X must be a variable.
+  ;; NOTE: X must be a variable.
   (unless (or (variable-possibly-boolean? x)
               (variable-possibly-nonboolean-nonnumber? x))
     (fail))
@@ -3586,14 +5396,14 @@ Otherwise returns the value of X."
         (when run?
           (if (and (not (eq (variable-enumerated-domain x) t))
                    (some #'numberp (variable-enumerated-domain x)))
-              ;; note: Could do less consing if had LOCAL DELETE-IF.
+              ;; NOTE: Could do less consing if had LOCAL DELETE-IF.
               ;;       This would also allow checking list only once.
               (set-enumerated-domain!
                x (remove-if #'numberp (variable-enumerated-domain x))))
           (run-noticers x)))))
 
 (defun restrict-boolean! (x)
-  ;; note: X must be a variable.
+  ;; NOTE: X must be a variable.
   (unless (variable-possibly-boolean? x) (fail))
   (if (or (eq (variable-value x) x) (not (variable? (variable-value x))))
       (let ((run? nil))
@@ -3628,14 +5438,14 @@ Otherwise returns the value of X."
                     (unless (null (variable-enumerated-antidomain x))
                       (setf (variable-enumerated-antidomain x) '()))))))
             ((not (every #'booleanp (variable-enumerated-domain x)))
-             ;; note: Could do less consing if had LOCAL DELETE-IF.
+             ;; NOTE: Could do less consing if had LOCAL DELETE-IF.
              ;;       This would also allow checking list only once.
              (set-enumerated-domain!
               x (remove-if-not #'booleanp (variable-enumerated-domain x)))))
           (run-noticers x)))))
 
 (defun restrict-nonboolean! (x)
-  ;; note: X must be a variable.
+  ;; NOTE: X must be a variable.
   (unless (or (variable-possibly-integer? x)
               (variable-possibly-noninteger-real? x)
               (variable-possibly-nonreal-number? x)
@@ -3651,15 +5461,15 @@ Otherwise returns the value of X."
                                         :test #'eq)
                                 :test #'eq))))
           ((some #'booleanp (variable-enumerated-domain x))
-           ;; note: Could do less consing if had LOCAL DELETE-IF.
+           ;; NOTE: Could do less consing if had LOCAL DELETE-IF.
            ;;       This would also allow checking list only once.
            (set-enumerated-domain!
             x (remove-if #'booleanp (variable-enumerated-domain x)))))
     (run-noticers x)))
 
 (defun restrict-lower-bound! (x lower-bound)
-  ;; note: X must be a variable.
-  ;; note: LOWER-BOUND must be a real constant.
+  ;; NOTE: X must be a variable.
+  ;; NOTE: LOWER-BOUND must be a real constant.
   (if (variable-integer? x) (setf lower-bound (ceiling lower-bound)))
   (when (and (or (eq (variable-value x) x) (not (variable? (variable-value x))))
              (or (not (variable-lower-bound x))
@@ -3668,9 +5478,10 @@ Otherwise returns the value of X."
         (fail))
     (when (or (not (variable-lower-bound x))
               (not (variable-upper-bound x))
-              (>= (/ (- lower-bound (variable-lower-bound x))
-                     (- (variable-upper-bound x) (variable-lower-bound x)))
-                  *minimum-shrink-ratio*))
+              (roughly->=
+               (/ (- lower-bound (variable-lower-bound x))
+                  (- (variable-upper-bound x) (variable-lower-bound x)))
+               *minimum-shrink-ratio*))
       (local (setf (variable-lower-bound x) lower-bound))
       (cond ((eq (variable-enumerated-domain x) t)
              (if (and lower-bound
@@ -3684,18 +5495,22 @@ Otherwise returns the value of X."
                                       (variable-upper-bound x)))))
             ((some #'(lambda (element) (< element lower-bound))
                    (variable-enumerated-domain x))
-             ;; note: Could do less consing if had LOCAL DELETE-IF.
+             ;; NOTE: Could do less consing if had LOCAL DELETE-IF.
              ;;       This would also allow checking list only once.
              (set-enumerated-domain!
               x (remove-if #'(lambda (element) (< element lower-bound))
                            (variable-enumerated-domain x)))))
+      (when (and (variable-lower-bound x)
+                 (variable-upper-bound x)
+                 (roughly-= (variable-upper-bound x) (variable-lower-bound x)))
+        (local (setf (variable-value x) (variable-lower-bound x))))
       (run-noticers x))))
 
 (defun restrict-upper-bound! (x upper-bound)
-  ;; note: X must be a variable.
-  ;; note: UPPER-BOUND must be a real constant.
+  ;; NOTE: X must be a variable.
+  ;; NOTE: UPPER-BOUND must be a real constant.
   (when (variable-integer? x)
-    (setf upper-bound (floor upper-bound)))
+    (local (setf upper-bound (floor upper-bound))))
   (when (and (or (eq (variable-value x) x) (not (variable? (variable-value x))))
              (or (not (variable-upper-bound x))
                  (< upper-bound (variable-upper-bound x))))
@@ -3703,9 +5518,10 @@ Otherwise returns the value of X."
       (fail))
     (when (or (not (variable-lower-bound x))
               (not (variable-upper-bound x))
-              (>= (/ (- (variable-upper-bound x) upper-bound)
-                     (- (variable-upper-bound x) (variable-lower-bound x)))
-                  *minimum-shrink-ratio*))
+              (roughly->=
+               (/ (- (variable-upper-bound x) upper-bound)
+                  (- (variable-upper-bound x) (variable-lower-bound x)))
+               *minimum-shrink-ratio*))
       (local (setf (variable-upper-bound x) upper-bound))
       (cond ((eq (variable-enumerated-domain x) t)
              (when (and (variable-lower-bound x)
@@ -3719,16 +5535,20 @@ Otherwise returns the value of X."
                                     upper-bound))))
             ((some #'(lambda (element) (> element upper-bound))
                    (variable-enumerated-domain x))
-             ;; note: Could do less consing if had LOCAL DELETE-IF.
+             ;; NOTE: Could do less consing if had LOCAL DELETE-IF.
              ;;       This would also allow checking list only once.
              (set-enumerated-domain!
               x (remove-if #'(lambda (element) (> element upper-bound))
                            (variable-enumerated-domain x)))))
+      (when (and (variable-lower-bound x)
+                 (variable-upper-bound x)
+                 (roughly-= (variable-lower-bound x) (variable-upper-bound x)))
+        (local (setf (variable-value x) (variable-lower-bound x))))
       (run-noticers x))))
 
 (defun restrict-bounds! (x lower-bound upper-bound)
-  ;; note: X must be a variable.
-  ;; note: LOWER-BOUND and UPPER-BOUND must be real constants.
+  ;; NOTE: X must be a variable.
+  ;; NOTE: LOWER-BOUND and UPPER-BOUND must be real constants.
   (when (variable-integer? x)
     (if lower-bound (setf lower-bound (ceiling lower-bound)))
     (if upper-bound (setf upper-bound (floor upper-bound))))
@@ -3737,9 +5557,9 @@ Otherwise returns the value of X."
         (when (and lower-bound
                    (or (not (variable-lower-bound x))
                        (> lower-bound (variable-lower-bound x))))
-          (if (and (variable-upper-bound x)
-                   (< (variable-upper-bound x) lower-bound))
-              (fail))
+          (when (and (variable-upper-bound x)
+                     (< (variable-upper-bound x) lower-bound))
+            (fail))
           (when (or (not (variable-lower-bound x))
                     (not (variable-upper-bound x))
                     (>= (/ (- lower-bound (variable-lower-bound x))
@@ -3750,14 +5570,15 @@ Otherwise returns the value of X."
         (when (and upper-bound
                    (or (not (variable-upper-bound x))
                        (< upper-bound (variable-upper-bound x))))
-          (if (and (variable-lower-bound x)
-                   (> (variable-lower-bound x) upper-bound))
-              (fail))
+          (when (and (variable-lower-bound x)
+                     (> (variable-lower-bound x) upper-bound))
+            (fail))
           (when (or (not (variable-lower-bound x))
                     (not (variable-upper-bound x))
-                    (>= (/ (- (variable-upper-bound x) upper-bound)
-                           (- (variable-upper-bound x) (variable-lower-bound x)))
-                        *minimum-shrink-ratio*))
+                    (roughly->=
+                     (/ (- (variable-upper-bound x) upper-bound)
+                        (- (variable-upper-bound x) (variable-lower-bound x)))
+                     *minimum-shrink-ratio*))
             (local (setf (variable-upper-bound x) upper-bound))
             (setf run? t)))
         (when run?
@@ -3766,9 +5587,10 @@ Otherwise returns the value of X."
                           (variable-upper-bound x)
                           (variable-integer? x)
                           (or (null *maximum-discretization-range*)
-                              (<= (- (variable-upper-bound x)
-                                     (variable-lower-bound x))
-                                  *maximum-discretization-range*)))
+                              (roughly-<=
+                               (- (variable-upper-bound x)
+                                  (variable-lower-bound x))
+                               *maximum-discretization-range*)))
                      (set-enumerated-domain!
                       x (integers-between
                          (variable-lower-bound x)
@@ -3779,13 +5601,36 @@ Otherwise returns the value of X."
                      (and upper-bound
                           (some #'(lambda (element) (> element upper-bound))
                                 (variable-enumerated-domain x))))
-                 ;; note: Could do less consing if had LOCAL DELETE-IF.
+                 ;; NOTE: Could do less consing if had LOCAL DELETE-IF.
                  ;;       This would also allow checking list only once.
                  (set-enumerated-domain!
                   x (remove-if #'(lambda (element)
                                    (or (and lower-bound (< element lower-bound))
                                        (and upper-bound (> element upper-bound))))
                                (variable-enumerated-domain x)))))
+          ;; When the range-size of x is 0, set (variable-value x)
+          (let ((domain (domain-size x))
+                (range (range-size x))
+                (enumerated (variable-enumerated-domain x))
+                (lower (variable-lower-bound x)))
+            (declare (type (or null real) range)
+                     (type (or null integer) domain))
+            (when (or (and (numberp domain) (= domain 1))
+                      (and (numberp range) (roughly-= range 0)))
+              (restrict-value! x (cond
+                                   ;; No action if X already has a known numerical value
+                                   ((numberp (variable-value x)) (variable-value x))
+                                   ;; Use enumerated domain if it only has one element
+                                   ((and (listp enumerated)
+                                         ;; Enumerated domain has exactly one element
+                                         enumerated (null (rest enumerated)))
+                                    (first enumerated))
+                                   ;; Bounds are equivalent
+                                   ((= lower (variable-upper-bound x)) lower)
+                                   ;; Should never happen, but just in case
+                                   (t
+                                    (warn "restrict-bounds! bug: ~A has a single-value domain that cannot be resolved!" x)
+                                    (variable-value x))))))
           (run-noticers x)))))
 
 (defun prune-enumerated-domain (x &optional (enumerated-domain (variable-enumerated-domain x)))
@@ -3815,7 +5660,7 @@ Otherwise returns the value of X."
                  enumerated-domain))
 
 (defun share! (x y)
-  ;; note: X and Y must be variables such that (EQ X (VALUE-OF X)) and
+  ;; NOTE: X and Y must be variables such that (EQ X (VALUE-OF X)) and
   ;;       (EQ Y (VALUE-OF Y)).
   (let ((run? nil)
         (y-lower-bound? nil)
@@ -3934,15 +5779,15 @@ Otherwise returns the value of X."
     (run-noticers y)))
 
 (defun restrict-value! (x value)
-  ;; note: X must be a variable such that (EQ X (VALUE-OF X)).
-  ;; note: VALUE must not be a variable.
+  ;; NOTE: X must be a variable such that (EQ X (VALUE-OF X)).
+  ;; NOTE: VALUE must not be a variable.
   (if (occurs-in? x value) (fail))
-  (typecase value
+  (etypecase value
     (integer (unless (variable-possibly-integer? x) (fail)))
     (real (unless (variable-possibly-noninteger-real? x) (fail)))
     (number (unless (variable-possibly-nonreal-number? x) (fail)))
     (boolean (unless (variable-possibly-boolean? x) (fail)))
-    (otherwise (unless (variable-possibly-nonboolean-nonnumber? x) (fail))))
+    (t (unless (variable-possibly-nonboolean-nonnumber? x) (fail))))
   ;; needs work: This is sound only if VALUE does not contain any variables.
   (if (eq (variable-enumerated-domain x) t)
       (if (member value (variable-enumerated-antidomain x) :test #'equal)
@@ -3956,168 +5801,195 @@ Otherwise returns the value of X."
                     (> value (variable-upper-bound x)))))
       (fail))
   (local (setf (variable-value x) value)
-         (typecase value
-           (integer (if (variable-possibly-noninteger-real? x)
-                        (setf (variable-possibly-noninteger-real? x) nil))
-                    (if (variable-possibly-nonreal-number? x)
-                        (setf (variable-possibly-nonreal-number? x) nil))
-                    (if (variable-possibly-boolean? x)
-                        (setf (variable-possibly-boolean? x) nil))
-                    (if (variable-possibly-nonboolean-nonnumber? x)
-                        (setf (variable-possibly-nonboolean-nonnumber? x) nil))
-                    (if (or (null (variable-lower-bound x))
-                            (not (integerp (variable-lower-bound x)))
-                            (> value (variable-lower-bound x)))
-                        (setf (variable-lower-bound x) value))
-                    (if (or (null (variable-upper-bound x))
-                            (not (integerp (variable-upper-bound x)))
-                            (< value (variable-upper-bound x)))
-                        (setf (variable-upper-bound x) value)))
-           (real (if (variable-possibly-integer? x)
-                     (setf (variable-possibly-integer? x) nil))
-                 (if (variable-possibly-nonreal-number? x)
-                     (setf (variable-possibly-nonreal-number? x) nil))
-                 (if (variable-possibly-boolean? x)
-                     (setf (variable-possibly-boolean? x) nil))
-                 (if (variable-possibly-nonboolean-nonnumber? x)
-                     (setf (variable-possibly-nonboolean-nonnumber? x) nil))
-                 (if (or (null (variable-lower-bound x))
-                         (> value (variable-lower-bound x)))
-                     (setf (variable-lower-bound x) value))
-                 (if (or (null (variable-upper-bound x))
-                         (< value (variable-upper-bound x)))
-                     (setf (variable-upper-bound x) value)))
-           (number (if (variable-possibly-integer? x)
-                       (setf (variable-possibly-integer? x) nil))
-                   (if (variable-possibly-noninteger-real? x)
-                       (setf (variable-possibly-noninteger-real? x) nil))
-                   (if (variable-possibly-boolean? x)
-                       (setf (variable-possibly-boolean? x) nil))
-                   (if (variable-possibly-nonboolean-nonnumber? x)
-                       (setf (variable-possibly-nonboolean-nonnumber? x) nil)))
-           (boolean (if (variable-possibly-integer? x)
-                        (setf (variable-possibly-integer? x) nil))
-                    (if (variable-possibly-noninteger-real? x)
-                        (setf (variable-possibly-noninteger-real? x) nil))
-                    (if (variable-possibly-nonreal-number? x)
-                        (setf (variable-possibly-nonreal-number? x) nil))
-                    (if (variable-possibly-nonboolean-nonnumber? x)
-                        (setf (variable-possibly-nonboolean-nonnumber? x) nil)))
-           (otherwise (if (variable-possibly-integer? x)
-                          (setf (variable-possibly-integer? x) nil))
-                      (if (variable-possibly-noninteger-real? x)
-                          (setf (variable-possibly-noninteger-real? x) nil))
-                      (if (variable-possibly-nonreal-number? x)
-                          (setf (variable-possibly-nonreal-number? x) nil))
-                      (if (variable-possibly-boolean? x)
-                          (setf (variable-possibly-boolean? x) nil))))
-         (cond ((eq (variable-enumerated-domain x) t)
-                ;; needs work: This is sound only if VALUE does not contain any
-                ;;             variables.
-                (setf (variable-enumerated-domain x) (list value))
-                (setf (variable-enumerated-antidomain x) '()))
-               ((not (null (rest (variable-enumerated-domain x))))
-                ;; needs work: This is sound only if VALUE does not contain any
-                ;;             variables.
-                (setf (variable-enumerated-domain x) (list value)))))
+    (etypecase value
+      (integer (if (variable-possibly-noninteger-real? x)
+                   (setf (variable-possibly-noninteger-real? x) nil))
+       (if (variable-possibly-nonreal-number? x)
+           (setf (variable-possibly-nonreal-number? x) nil))
+       (if (variable-possibly-boolean? x)
+           (setf (variable-possibly-boolean? x) nil))
+       (if (variable-possibly-nonboolean-nonnumber? x)
+           (setf (variable-possibly-nonboolean-nonnumber? x) nil))
+       (if (or (null (variable-lower-bound x))
+               (not (integerp (variable-lower-bound x)))
+               (> value (variable-lower-bound x)))
+           (setf (variable-lower-bound x) value))
+       (if (or (null (variable-upper-bound x))
+               (not (integerp (variable-upper-bound x)))
+               (< value (variable-upper-bound x)))
+           (setf (variable-upper-bound x) value)))
+      (real (if (variable-possibly-integer? x)
+                (setf (variable-possibly-integer? x) nil))
+       (if (variable-possibly-nonreal-number? x)
+           (setf (variable-possibly-nonreal-number? x) nil))
+       (if (variable-possibly-boolean? x)
+           (setf (variable-possibly-boolean? x) nil))
+       (if (variable-possibly-nonboolean-nonnumber? x)
+           (setf (variable-possibly-nonboolean-nonnumber? x) nil))
+       (if (or (null (variable-lower-bound x))
+               (> value (variable-lower-bound x)))
+           (setf (variable-lower-bound x) value))
+       (if (or (null (variable-upper-bound x))
+               (< value (variable-upper-bound x)))
+           (setf (variable-upper-bound x) value)))
+      (number (if (variable-possibly-integer? x)
+                  (setf (variable-possibly-integer? x) nil))
+       (if (variable-possibly-noninteger-real? x)
+           (setf (variable-possibly-noninteger-real? x) nil))
+       (if (variable-possibly-boolean? x)
+           (setf (variable-possibly-boolean? x) nil))
+       (if (variable-possibly-nonboolean-nonnumber? x)
+           (setf (variable-possibly-nonboolean-nonnumber? x) nil)))
+      (boolean (if (variable-possibly-integer? x)
+                   (setf (variable-possibly-integer? x) nil))
+       (if (variable-possibly-noninteger-real? x)
+           (setf (variable-possibly-noninteger-real? x) nil))
+       (if (variable-possibly-nonreal-number? x)
+           (setf (variable-possibly-nonreal-number? x) nil))
+       (if (variable-possibly-nonboolean-nonnumber? x)
+           (setf (variable-possibly-nonboolean-nonnumber? x) nil)))
+      (t (if (variable-possibly-integer? x)
+             (setf (variable-possibly-integer? x) nil))
+       (if (variable-possibly-noninteger-real? x)
+           (setf (variable-possibly-noninteger-real? x) nil))
+       (if (variable-possibly-nonreal-number? x)
+           (setf (variable-possibly-nonreal-number? x) nil))
+       (if (variable-possibly-boolean? x)
+           (setf (variable-possibly-boolean? x) nil))))
+    (cond ((eq (variable-enumerated-domain x) t)
+           ;; needs work: This is sound only if VALUE does not contain any
+           ;;             variables.
+           (setf (variable-enumerated-domain x) (list value))
+           (setf (variable-enumerated-antidomain x) '()))
+          ((not (null (rest (variable-enumerated-domain x))))
+           ;; needs work: This is sound only if VALUE does not contain any
+           ;;             variables.
+           (setf (variable-enumerated-domain x) (list value)))))
   (run-noticers x))
 
 (defun restrict-true! (x)
-  ;; note: X must be a Boolean variable.
+  ;; NOTE: X must be a Boolean variable.
   (if (eq (variable-value x) nil) (fail))
   (when (eq (variable-value x) x)
-    (local (setf (variable-value x) t)
-           (setf (variable-enumerated-domain x) '(t)))
+    (local
+      (setf (variable-value x) t)
+      (setf (variable-enumerated-domain x) '(t)))
     (run-noticers x)))
 
 (defun restrict-false! (x)
-  ;; note: X must be a Boolean variable.
+  ;; NOTE: X must be a Boolean variable.
   (if (eq (variable-value x) t) (fail))
   (when (eq (variable-value x) x)
-    (local (setf (variable-value x) nil)
-           (setf (variable-enumerated-domain x) '(nil)))
+    (local
+      (setf (variable-value x) nil)
+      (setf (variable-enumerated-domain x) '(nil)))
     (run-noticers x)))
 
 (defun set-enumerated-domain! (x enumerated-domain)
-  ;; note: X must be a variable such that (EQ X (VALUE-OF X)).
-  ;; note: All callers must insure that the new ENUMERATED-DOMAIN is a subset
+  ;; NOTE: X must be a variable such that (EQ X (VALUE-OF X)).
+  ;; NOTE: All callers must insure that the new ENUMERATED-DOMAIN is a subset
   ;;       of the old one.
+  ;; NOTE: Returns `nil' if domain isn't updated, `t' if it is
   (if (null enumerated-domain) (fail))
   (local
-    (cond
-      ((eq (variable-enumerated-domain x) t)
-       (setf (variable-enumerated-domain x) enumerated-domain)
-       (unless (null (variable-enumerated-antidomain x))
-         (setf (variable-enumerated-antidomain x) '()))
-       (if (and (variable-possibly-boolean? x)
-                (not (some #'booleanp enumerated-domain)))
-           (setf (variable-possibly-boolean? x) nil))
-       (if (and (variable-possibly-nonboolean-nonnumber? x)
-                (not (some #'(lambda (x)
-                               (and (not (booleanp x)) (not (numberp x))))
-                           enumerated-domain)))
-           (setf (variable-possibly-nonboolean-nonnumber? x) nil))
-       (if (and (variable-possibly-nonreal-number? x)
-                (not (some #'(lambda (x) (and (not (realp x)) (numberp x)))
-                           enumerated-domain)))
-           (setf (variable-possibly-nonreal-number? x) nil))
-       (if (and (variable-possibly-noninteger-real? x)
-                (not (some #'(lambda (x) (and (not (integerp x)) (realp x)))
-                           enumerated-domain)))
-           (setf (variable-possibly-noninteger-real? x) nil))
-       (if (and (variable-possibly-integer? x)
-                (not (some #'integerp enumerated-domain)))
-           (setf (variable-possibly-integer? x) nil))
-       (if (variable-real? x)
-           (let ((lower-bound (reduce #'min enumerated-domain))
-                 (upper-bound (reduce #'max enumerated-domain)))
-             (if (or (null (variable-lower-bound x))
-                     (> lower-bound (variable-lower-bound x)))
-                 (setf (variable-lower-bound x) lower-bound))
-             (if (or (null (variable-upper-bound x))
-                     (< upper-bound (variable-upper-bound x)))
-                 (setf (variable-upper-bound x) upper-bound))))
-       (if (null (rest enumerated-domain))
-           (setf (variable-value x) (first enumerated-domain)))
-       t)
-      ((< (length enumerated-domain) (length (variable-enumerated-domain x)))
-       (setf (variable-enumerated-domain x) enumerated-domain)
-       (if (and (variable-possibly-boolean? x)
-                (not (some #'booleanp enumerated-domain)))
-           (setf (variable-possibly-boolean? x) nil))
-       (if (and (variable-possibly-nonboolean-nonnumber? x)
-                (not (some #'(lambda (x)
-                               (and (not (booleanp x)) (not (numberp x))))
-                           enumerated-domain)))
-           (setf (variable-possibly-nonboolean-nonnumber? x) nil))
-       (if (and (variable-possibly-nonreal-number? x)
-                (not (some #'(lambda (x) (and (not (realp x)) (numberp x)))
-                           enumerated-domain)))
-           (setf (variable-possibly-nonreal-number? x) nil))
-       (if (and (variable-possibly-noninteger-real? x)
-                (not (some #'(lambda (x) (and (not (integerp x)) (realp x)))
-                           enumerated-domain)))
-           (setf (variable-possibly-noninteger-real? x) nil))
-       (if (and (variable-possibly-integer? x)
-                (not (some #'integerp enumerated-domain)))
-           (setf (variable-possibly-integer? x) nil))
-       (if (variable-real? x)
-           (let ((lower-bound (reduce #'min enumerated-domain))
-                 (upper-bound (reduce #'max enumerated-domain)))
-             (if (or (null (variable-lower-bound x))
-                     (> lower-bound (variable-lower-bound x)))
-                 (setf (variable-lower-bound x) lower-bound))
-             (if (or (null (variable-upper-bound x))
-                     (< upper-bound (variable-upper-bound x)))
-                 (setf (variable-upper-bound x) upper-bound))))
-       (if (null (rest enumerated-domain))
-           (setf (variable-value x) (first enumerated-domain)))
-       t)
-      (t nil))))
+    (when
+        ;; Update enumerated domain if it needs to be updated
+        (cond
+          ((eq (variable-enumerated-domain x) t)
+           (setf (variable-enumerated-domain x) enumerated-domain)
+           (unless (null (variable-enumerated-antidomain x))
+             (setf (variable-enumerated-antidomain x) '()))
+           (if (and (variable-possibly-boolean? x)
+                    (not (some #'booleanp enumerated-domain)))
+               (setf (variable-possibly-boolean? x) nil))
+           (if (and (variable-possibly-nonboolean-nonnumber? x)
+                    (not (some #'(lambda (x)
+                                   (and (not (booleanp x)) (not (numberp x))))
+                               enumerated-domain)))
+               (setf (variable-possibly-nonboolean-nonnumber? x) nil))
+           (if (and (variable-possibly-nonreal-number? x)
+                    (not (some #'(lambda (x) (and (not (realp x)) (numberp x)))
+                               enumerated-domain)))
+               (setf (variable-possibly-nonreal-number? x) nil))
+           (if (and (variable-possibly-noninteger-real? x)
+                    (not (some #'(lambda (x) (and (not (integerp x)) (realp x)))
+                               enumerated-domain)))
+               (setf (variable-possibly-noninteger-real? x) nil))
+           (if (and (variable-possibly-integer? x)
+                    (not (some #'integerp enumerated-domain)))
+               (setf (variable-possibly-integer? x) nil))
+           (if (variable-real? x)
+               (let ((lower-bound (reduce #'min enumerated-domain))
+                     (upper-bound (reduce #'max enumerated-domain)))
+                 (if (or (null (variable-lower-bound x))
+                         (> lower-bound (variable-lower-bound x)))
+                     (setf (variable-lower-bound x) lower-bound))
+                 (if (or (null (variable-upper-bound x))
+                         (< upper-bound (variable-upper-bound x)))
+                     (setf (variable-upper-bound x) upper-bound))))
+           (if (null (rest enumerated-domain))
+               (setf (variable-value x) (first enumerated-domain)))
+           t)
+          ((< (length enumerated-domain) (length (variable-enumerated-domain x)))
+           (setf (variable-enumerated-domain x) enumerated-domain)
+           (if (and (variable-possibly-boolean? x)
+                    (not (some #'booleanp enumerated-domain)))
+               (setf (variable-possibly-boolean? x) nil))
+           (if (and (variable-possibly-nonboolean-nonnumber? x)
+                    (not (some #'(lambda (x)
+                                   (and (not (booleanp x)) (not (numberp x))))
+                               enumerated-domain)))
+               (setf (variable-possibly-nonboolean-nonnumber? x) nil))
+           (if (and (variable-possibly-nonreal-number? x)
+                    (not (some #'(lambda (x) (and (not (realp x)) (numberp x)))
+                               enumerated-domain)))
+               (setf (variable-possibly-nonreal-number? x) nil))
+           (if (and (variable-possibly-noninteger-real? x)
+                    (not (some #'(lambda (x) (and (not (integerp x)) (realp x)))
+                               enumerated-domain)))
+               (setf (variable-possibly-noninteger-real? x) nil))
+           (if (and (variable-possibly-integer? x)
+                    (not (some #'integerp enumerated-domain)))
+               (setf (variable-possibly-integer? x) nil))
+           (if (variable-real? x)
+               (let ((lower-bound (reduce #'min enumerated-domain))
+                     (upper-bound (reduce #'max enumerated-domain)))
+                 (if (or (null (variable-lower-bound x))
+                         (> lower-bound (variable-lower-bound x)))
+                     (setf (variable-lower-bound x) lower-bound))
+                 (if (or (null (variable-upper-bound x))
+                         (< upper-bound (variable-upper-bound x)))
+                     (setf (variable-upper-bound x) upper-bound))))
+           (if (null (rest enumerated-domain))
+               (setf (variable-value x) (first enumerated-domain)))
+           t))
+      ;; Enumerated domain was updated, so
+      ;; update `variable-type' of x
+      (setf (variable-type x)
+            ;; Annotate the type with the current enumerated domain
+            (serapeum:~>>
+             ;; Get the current variable type
+             (variable-type x)
+             ;; Remove prior enumeration types
+             ;; (e.g. from a prior run of
+             ;; `set-enumerated-domain!')
+             (remove-if
+              (serapeum:op
+                (match _
+                  ((guard
+                    (list* 'or args)
+                    ;; Every component of args is a `value'
+                    ;; form.
+                    (every (lambda-match ((list 'value _) t)) args))
+                   t))))
+             ;; Add the new domain
+             (cons (variable-enumerated-domain-type x))))
+      ;; Return t to signal success
+      t)))
 
 (defun restrict-enumerated-domain! (x enumerated-domain)
-  ;; note: X must be a variable such that (EQ X (VALUE-OF X)).
-  ;; note: ENUMERATED-DOMAIN must not be a variable.
+  ;; NOTE: X must be a variable such that (EQ X (VALUE-OF X)).
+  ;; NOTE: ENUMERATED-DOMAIN must not be a variable.
   (unless (typep enumerated-domain 'sequence) (fail))
   (when (every #'ground? enumerated-domain)
     (setf enumerated-domain
@@ -4156,11 +6028,12 @@ Otherwise returns the value of X."
                               :test #'equal)
               (intersection (variable-enumerated-domain x) enumerated-domain
                             :test #'equal)))
-    (if (set-enumerated-domain! x enumerated-domain) (run-noticers x))))
+    (when (set-enumerated-domain! x enumerated-domain)
+      (run-noticers x))))
 
 (defun restrict-enumerated-antidomain! (x enumerated-antidomain)
-  ;; note: X must be a variable such that (EQ X (VALUE-OF X)).
-  ;; note: ENUMERATED-ANTIDOMAIN must not be a variable.
+  ;; NOTE: X must be a variable such that (EQ X (VALUE-OF X)).
+  ;; NOTE: ENUMERATED-ANTIDOMAIN must not be a variable.
   (unless (typep enumerated-antidomain 'sequence) (fail))
   (when (every #'ground? enumerated-antidomain)
     (setf enumerated-antidomain
@@ -4184,51 +6057,117 @@ Otherwise returns the value of X."
 ;;; Rules
 
 (defun +-rule-up (z x y)
-  (if (and (variable-integer? x) (variable-integer? y)) (restrict-integer! z))
-  ;; note: We can't assert that Z in not an integer when either X or Y are not
+  (when (and (variable-integer? x) (variable-integer? y)) (restrict-integer! z))
+  ;; NOTE: We can't assert that Z in not an integer when either X or Y are not
   ;;       integers since they may be Gaussian integers. But we can if either
   ;;       X or Y is real. If the Screamer type system could distinguish
   ;;       Gaussian integers from other complex numbers we could whenever X or
   ;;       Y was not a Gaussian integer.
-  (if (and (or (variable-noninteger? x) (variable-noninteger? y))
-           (or (variable-real? x) (variable-real? y)))
-      (restrict-noninteger! z))
-  (if (and (variable-real? x) (variable-real? y)) (restrict-real! z))
-  ;; note: Ditto.
-  (if (and (or (variable-nonreal? x) (variable-nonreal? y))
-           (or (variable-real? x) (variable-real? y)))
-      (restrict-nonreal! z))
-  (if (and (variable-real? x) (variable-real? y) (variable-real? z))
+  ;; NOTE: Classic Screamer assumed that an integer can only be added to
+  ;; by two other integers. This is false, for instance 1 = 1/3 + 2/3.
+  ;; (when (and (or (variable-noninteger? x) (variable-noninteger? y))
+  ;;            (or (variable-real? x) (variable-real? y)))
+  ;;   (restrict-noninteger! z))
+  ;; NOTE: To mitigate the loss of the above, we check if one of X and Y are
+  ;; integers and the other isn't. In this case, the other must be a non-integer
+  ;; rational (in which case Z is a non-integer rational) or a non-rational real
+  ;; (e.g. floats) (in which case Z cannot be an integer or rational)
+  (when (and (alexandria:xor (variable-noninteger? x) (variable-noninteger? y))
+             ;; We assume both are reals. This should be guaranteed
+             ;; by the callers, but it's good and cheap to verify
+             (variable-real? x) (variable-real? y)
+             (or (variable-integer? x) (variable-integer? y)))
+    (restrict-noninteger! z))
+  ;; NOTE: To mitigate the loss of the above, when X and Y have explicit
+  ;; enumerated domains we brute force whether Z must be a non-integer
+  ;; TODO: Tracking rationals explicitly as a superset of integers
+  ;; would resolve this case much more simply
+  (when (or
+         ;; If Z has an enumerated domain which doesn't have integers
+         (and (listp (variable-enumerated-domain z))
+              (not (some #'integerp (variable-enumerated-domain z))))
+         ;; Check if X+Y must be a non-integer real
+         (and (variable-real? x) (variable-real? y)
+              ;; No point checking unless we already know Z could be
+              ;; a non-integer real
+              (variable-possibly-noninteger-real? z)
+              ;; No point checking if we already know Z is a
+              ;; non-integer
+              (not (variable-noninteger? z))
+              ;; Only check when both have explicit enumerated domains
+              (listp (variable-enumerated-domain x))
+              (listp (variable-enumerated-domain y))
+              ;; Check if X+Y must not be an integer
+              (let ((integer-possible nil)
+                    ;; Remove non-rationals since they can't resolve to integers
+                    ;; NOTE: If Screamer could track Gaussian integers, this
+                    ;; would be an invalid optimization, as e.g. floats could
+                    ;; also produce Gaussian integers
+                    (x-dom (remove-if-not #'rationalp (variable-enumerated-domain x)))
+                    (y-dom (remove-if-not #'rationalp (variable-enumerated-domain y))))
+                (block +-rule-up-check-noninteger-by-domain
+                  ;; Iterate through the enumerated domains
+                  (serapeum:nest
+                   (dolist (x-value x-dom))
+                   (serapeum:with-subtype-dispatch real (fixnum ratio single-float double-float) x-value)
+                   (dolist (y-value y-dom))
+                   (serapeum:with-subtype-dispatch real (fixnum ratio single-float double-float) y-value)
+                   (when (serapeum:~> (+ x-value y-value) (mod 1) (zerop))
+                     (setf integer-possible t)
+                     (return-from +-rule-up-check-noninteger-by-domain))))
+                ;; Integer is not possible
+                (not integer-possible))))
+    (restrict-noninteger! z))
+  (when (and (variable-real? x) (variable-real? y)) (restrict-real! z))
+  ;; NOTE: Reals can only be produced by addition of reals
+  (when (and (or (variable-nonreal? x) (variable-nonreal? y))
+             (or (variable-real? x) (variable-real? y)))
+    (restrict-nonreal! z))
+  (when (and (variable-real? x) (variable-real? y) (variable-real? z))
+    (let ((old-bounds (list (variable-lower-bound z)
+                            (variable-upper-bound z))))
       (restrict-bounds!
        z
        (infinity-+ (variable-lower-bound x) (variable-lower-bound y))
-       (infinity-+ (variable-upper-bound x) (variable-upper-bound y))))
+       (infinity-+ (variable-upper-bound x) (variable-upper-bound y)))
+      ;; Propagate new bounds
+      (unless (equal old-bounds
+                     (list (variable-lower-bound z)
+                           (variable-upper-bound z)))
+        (run-noticers z))))
   (let ((x (value-of x))
         (y (value-of y))
         (z (value-of z)))
-    (if (and (not (variable? x))
-             (not (variable? y))
-             (not (variable? z))
-             (/= z (+ x y)))
-        (fail))))
+    (when (and (not (or (variable? x)
+                        (variable? y)
+                        (variable? z)))
+               (/= z (+ x y)))
+      (fail))))
 
 (defun +-rule-down (z x y)
-  ;; note: We can't assert that X and Y are integers when Z is an integer since
+  ;; NOTE: We can't assert that X and Y are integers when Z is an integer since
   ;;       Z may be an integer when X and Y are Gaussian integers. But we can
-  ;;       make such an assertion if either X or Y is real. If the Screamer
+  ;;       make such an assertion if either X or Y is an integer. If the Screamer
   ;;       type system could distinguish Gaussian integers from other complex
   ;;       numbers we could make such an assertion whenever either X or Y was
   ;;       not a Gaussian integer.
-  (if (and (variable-integer? z) (or (variable-real? x) (variable-real? y)))
-      (restrict-integer! x))
-  ;; note: Ditto.
-  (if (and (variable-real? z) (or (variable-real? x) (variable-real? y)))
-      (restrict-real! x))
-  (if (and (variable-real? x) (variable-real? y) (variable-real? z))
+  (when (and (variable-integer? z) (or (variable-integer? x) (variable-integer? y)))
+    (restrict-integer! x))
+  ;; NOTE: Reals can only be produced by addition of reals
+  (when (and (variable-real? z) (or (variable-real? x) (variable-real? y)))
+    (restrict-real! x))
+  (when (and (variable-real? x) (variable-real? y) (variable-real? z))
+    (let ((old-bounds (list (variable-lower-bound x)
+                            (variable-upper-bound x))))
       (restrict-bounds!
        x
        (infinity-- (variable-lower-bound z) (variable-upper-bound y))
-       (infinity-- (variable-upper-bound z) (variable-lower-bound y))))
+       (infinity-- (variable-upper-bound z) (variable-lower-bound y)))
+      ;; Propagate new bounds
+      (unless (equal old-bounds
+                     (list (variable-lower-bound x)
+                           (variable-upper-bound x)))
+        (run-noticers x))))
   (let ((x (value-of x))
         (y (value-of y))
         (z (value-of z)))
@@ -4302,38 +6241,90 @@ Otherwise returns the value of X."
 
 (defun *-rule-up (z x y)
   (if (and (variable-integer? x) (variable-integer? y)) (restrict-integer! z))
-  ;; note: We can't assert that Z in not an integer when either X or Y are not
+  ;; NOTE: We can't assert that Z in not an integer when either X or Y are not
   ;;       integers since they may be Gaussian integers. But we can if either
   ;;       X or Y is real. If the Screamer type system could distinguish
   ;;       Gaussian integers from other complex numbers we could whenever X or
   ;;       Y was not a Gaussian integer.
-  (if (and (or (variable-noninteger? x) (variable-noninteger? y))
-           (or (variable-real? x) (variable-real? y)))
-      (restrict-noninteger! z))
+  ;;
+  ;; NOTE: Consider for instance 2/3 * 3/2. This produces an integer output.
+  ;; As such, we cannot assume that non-integers will not produce an integer,
+  ;; as classic Screamer assumed..
+  ;; (if (and (or (variable-noninteger? x) (variable-noninteger? y))
+  ;;          (or (variable-real? x) (variable-real? y)))
+  ;;     (restrict-noninteger! z))
+  ;; NOTE: To minimize the effect of removing the above assumption, we
+  ;; check if X and Y have enumerated domains, and if so check the full
+  ;; domain to see if Z is a non-integer.
+  ;; TODO: Tracking rationals explicitly as a superset of integers
+  ;; would resolve this case much more simply
+  (when (or
+         ;; If Z has an enumerated domain which doesn't have integers
+         (and (listp (variable-enumerated-domain z))
+              (not (some #'integerp (variable-enumerated-domain z))))
+         ;; Check if X*Y must be a non-integer real
+         (and (variable-real? x) (variable-real? y)
+              ;; No point checking unless we already know Z could be
+              ;; a non-integer real
+              (variable-possibly-noninteger-real? z)
+              ;; No point checking if we already know Z is a
+              ;; non-integer
+              (not (variable-noninteger? z))
+              ;; Only check when both have explicit enumerated domains
+              (listp (variable-enumerated-domain x))
+              (listp (variable-enumerated-domain y))
+              ;; Check if X*Y must not be an integer
+              (let ((integer-possible nil)
+                    ;; Remove non-rationals since they can't resolve to integers
+                    ;; NOTE: If Screamer could track Gaussian integers, this
+                    ;; would be an invalid optimization, as e.g. floats could
+                    ;; also produce Gaussian integers
+                    (x-dom (remove-if-not #'rationalp (variable-enumerated-domain x)))
+                    (y-dom (remove-if-not #'rationalp (variable-enumerated-domain y))))
+                (block *-rule-up-check-noninteger-by-domain
+                  ;; Iterate through the enumerated domains
+                  (dolist (x-value x-dom)
+                    (dolist (y-value y-dom)
+                      (when (integerp (* x-value y-value))
+                        (setf integer-possible t)
+                        (return-from *-rule-up-check-noninteger-by-domain)))))
+                ;; Integer is not possible
+                (not integer-possible))))
+    (restrict-noninteger! z))
   (if (and (variable-real? x) (variable-real? y)) (restrict-real! z))
-  ;; note: Ditto.
+  ;; NOTE: If either X or Y is non-real and the other is real, Z must be non-real.
   (if (and (or (variable-nonreal? x) (variable-nonreal? y))
            (or (variable-real? x) (variable-real? y)))
       (restrict-nonreal! z))
   (if (and (variable-real? x) (variable-real? y) (variable-real? z))
-      ;; note: Can sometimes do better than the following even when ranges are
+      ;; NOTE: Can sometimes do better than the following even when ranges are
       ;;       not finite.
       (restrict-bounds!
        z
-       (infinity-min
-        (infinity-* (variable-lower-bound x) (variable-lower-bound y))
+       (s:nest
         (infinity-min
-         (infinity-* (variable-lower-bound x) (variable-upper-bound y))
-         (infinity-min
-          (infinity-* (variable-upper-bound x) (variable-lower-bound y))
-          (infinity-* (variable-upper-bound x) (variable-upper-bound y)))))
-       (infinity-max
-        (infinity-* (variable-lower-bound x) (variable-lower-bound y))
+         (infinity-* (variable-lower-bound x)
+                     (variable-lower-bound y)))
+        (infinity-min
+         (infinity-* (variable-lower-bound x)
+                     (variable-upper-bound y)))
+        (infinity-min
+         (infinity-* (variable-upper-bound x)
+                     (variable-lower-bound y))
+         (infinity-* (variable-upper-bound x)
+                     (variable-upper-bound y))))
+       (s:nest
         (infinity-max
-         (infinity-* (variable-lower-bound x) (variable-upper-bound y))
-         (infinity-max
-          (infinity-* (variable-upper-bound x) (variable-lower-bound y))
-          (infinity-* (variable-upper-bound x) (variable-upper-bound y)))))))
+         (infinity-* (variable-lower-bound x)
+                     (variable-lower-bound y)))
+        (infinity-max
+         (infinity-* (variable-lower-bound x)
+                     (variable-upper-bound y)))
+        (infinity-max
+         (infinity-* (variable-upper-bound x)
+                     (variable-lower-bound y))
+         (infinity-* (variable-upper-bound x)
+                     (variable-upper-bound y))))))
   (let ((x (value-of x))
         (y (value-of y))
         (z (value-of z)))
@@ -4344,15 +6335,46 @@ Otherwise returns the value of X."
         (fail))))
 
 (defun *-rule-down (z x y)
-  ;; note: We can't assert that X and Y are integers when Z is an integer since
+  ;; NOTE: We can't assert that X and Y are integers when Z is an integer since
   ;;       Z may be an integer when X and Y are Gaussian integers. But we can
-  ;;       make such an assertion if either X or Y is real. If the Screamer
+  ;;       make such an assertion if either X or Y is an integer. If the Screamer
   ;;       type system could distinguish Gaussian integers from other complex
   ;;       numbers we could make such an assertion whenever either X or Y was
   ;;       not a Gaussian integer.
-  (if (and (variable-integer? z) (or (variable-real? x) (variable-real? y)))
-      (restrict-integer! x))
-  ;; note: Ditto.
+  ;; NOTE: Classic Screamer assumed that an integer can only be multiplied to
+  ;; by two other integers. This is false, for instance 1 = 2 * 1/2.
+  ;; (if (and (variable-integer? z) (or (variable-integer? x) (variable-integer? y)))
+  ;;     (restrict-integer! x))
+  ;; NOTE: To mitigate the loss of the above, when Z and Y have explicit
+  ;; enumerated domains we brute force whether X must be an integer
+  ;; TODO: Tracking rationals explicitly as a superset of integers
+  ;; would resolve this case much more simply
+  (when (and (variable-real? z) (variable-real? y)
+             ;; No point checking if we already know it's not an integer
+             (variable-possibly-integer? x)
+             ;; No point checking if we know for sure X is an integer
+             (not (variable-integer? x))
+             ;; When both have explicit enumerated domains
+             (listp (variable-enumerated-domain z))
+             (listp (variable-enumerated-domain y))
+             ;; Check if Z/Y must be an integer
+             (let ((noninteger-possible nil)
+                   ;; Remove non-rationals since they can't resolve to integers
+                   ;; NOTE: If Screamer could track Gaussian integers, this
+                   ;; would be an invalid optimization, as e.g. floats could
+                   ;; also produce Gaussian integers
+                   (z-dom (remove-if-not #'rationalp (variable-enumerated-domain z)))
+                   (y-dom (remove-if-not #'rationalp (variable-enumerated-domain y))))
+               (block *-rule-down-check-necessarily-integer-by-domain
+                 ;; Iterate through the enumerated domains
+                 (dolist (z-value z-dom)
+                   (dolist (y-value y-dom)
+                     (unless (or (zerop y-value) (integerp (/ z-value y-value)))
+                       (setf noninteger-possible t)
+                       (return-from *-rule-down-check-necessarily-integer-by-domain)))))
+               (not noninteger-possible)))
+    (restrict-integer! x))
+  ;; NOTE: Reals can only be produced by multiplication of reals.
   (if (and (variable-real? z) (or (variable-real? x) (variable-real? y)))
       (restrict-real! x))
   (if (and (variable-real? x) (variable-real? y) (variable-real? z))
@@ -4386,7 +6408,7 @@ Otherwise returns the value of X."
         (fail))))
 
 (defun min-rule-down (z x y)
-  ;; note: The analog of the following for upper bounds, namely restricting
+  ;; NOTE: The analog of the following for upper bounds, namely restricting
   ;;       the upper bound of either X or Y to (VARIABLE-UPPER-BOUND Z) is
   ;;       nondeterministic.
   (if (variable-lower-bound z)
@@ -4420,7 +6442,7 @@ Otherwise returns the value of X."
         (fail))))
 
 (defun max-rule-down (z x y)
-  ;; note: The analog of the following for lower bounds, namely restricting
+  ;; NOTE: The analog of the following for lower bounds, namely restricting
   ;;       the lower bound of either X or Y to (VARIABLE-LOWER-BOUND Z) is
   ;;       nondeterministic.
   (if (variable-upper-bound z)
@@ -4436,13 +6458,37 @@ Otherwise returns the value of X."
 
 (defun =-rule (x y)
   (cond
-    ;; note: I forget why +-RULE *-RULE MIN-RULE and MAX-RULE must perform the
+    ;; NOTE: I forget why +-RULE *-RULE MIN-RULE and MAX-RULE must perform the
     ;;       check in the second COND clause irrespective of whether the first
     ;;       clause is executed.
     ((and (variable-real? x) (variable-real? y))
      (restrict-bounds! x (variable-lower-bound y) (variable-upper-bound y))
      (restrict-bounds! y (variable-lower-bound x) (variable-upper-bound x)))
-    ((and (not (variable? x)) (not (variable? y)) (/= x y)) (fail))))
+    ((and (not (variable? x)) (not (variable? y)) (/= x y)) (fail)))
+  (when (or (variable? x) (variable? y))
+    (let ((xdom (cond
+                  ((and (variable? x)
+                        (subtypep (type-of (variable-enumerated-domain x)) 'list))
+                   (variable-enumerated-domain x))
+                  ((bound? x) (list (value-of x)))
+                  (t nil)))
+          (ydom (cond
+                  ((and (variable? y)
+                        (subtypep (type-of (variable-enumerated-domain y)) 'list))
+                   (variable-enumerated-domain y))
+                  ((bound? y) (list (value-of y)))
+                  (t nil))))
+      (when (and xdom ydom)
+        (let ((filter-func (lambda (num)
+                             (and
+                              (member num xdom :test #'=)
+                              (member num ydom :test #'=)))))
+          (let ((new-xdom (remove-if-not filter-func xdom))
+                (new-ydom (remove-if-not filter-func ydom)))
+            (when (variable? x)
+              (restrict-enumerated-domain! x new-xdom))
+            (when (variable? y)
+              (restrict-enumerated-domain! y new-ydom))))))))
 
 (defun <=-rule (x y)
   (if (variable-lower-bound x)
@@ -4464,10 +6510,22 @@ Otherwise returns the value of X."
     (if (and (not (variable? x)) (not (variable? y)) (>= x y)) (fail))))
 
 (defun /=-rule (x y)
-  ;; note: Got rid of the nondeterministic version of /=-RULE.
-  (let ((x (value-of x))
-        (y (value-of y)))
-    (if (and (not (variable? x)) (not (variable? y)) (= x y)) (fail))))
+  ;; NOTE: Got rid of the nondeterministic version of /=-RULE.
+  (let ((xv (value-of x))
+        (yv (value-of y)))
+    (cond ((and (not (variable? xv)) (not (variable? yv)) (= xv yv)) (fail))
+          ((and (bound? xv)
+                (variable? y))
+           (if (listp (variable-enumerated-domain y))
+               (when (member (value-of xv) (variable-enumerated-domain y))
+                 (restrict-enumerated-domain! y (remove (value-of xv) (variable-enumerated-domain y))))
+               (restrict-enumerated-antidomain! y (cons (value-of xv) (variable-enumerated-antidomain y)))))
+          ((and (bound? yv)
+                (variable? x))
+           (if (listp (variable-enumerated-domain x))
+               (when (member (value-of yv) (variable-enumerated-domain x))
+                 (restrict-enumerated-domain! x (remove (value-of yv) (variable-enumerated-domain x))))
+               (restrict-enumerated-antidomain! x (cons (value-of yv) (variable-enumerated-antidomain x))))))))
 
 ;;; Lifted Arithmetic Functions (Two argument optimized)
 
@@ -4487,7 +6545,8 @@ Otherwise returns the value of X."
              (attach-noticer!
               #'(lambda () (+-rule-up z x y) (+-rule-down z x y)) y)
              (attach-noticer!
-              #'(lambda () (+-rule-down z x y) (+-rule-down z y x)) z)
+              #'(lambda () (+-rule-down z x y) (+-rule-down z y x)) z
+              :dependencies (list x y))
              z))))
 
 (defun -v2 (x y)
@@ -4505,7 +6564,8 @@ Otherwise returns the value of X."
              (attach-noticer!
               #'(lambda () (+-rule-up x y z) (+-rule-down x z y)) y)
              (attach-noticer!
-              #'(lambda () (+-rule-up x y z) (+-rule-down x y z)) z)
+              #'(lambda () (+-rule-up x y z) (+-rule-down x y z)) z
+              :dependencies (list x y))
              z))))
 
 (defun *v2 (x y)
@@ -4526,7 +6586,8 @@ Otherwise returns the value of X."
              (attach-noticer!
               #'(lambda () (*-rule-up z x y) (*-rule-down z x y)) y)
              (attach-noticer!
-              #'(lambda () (*-rule-down z x y) (*-rule-down z y x)) z)
+              #'(lambda () (*-rule-down z x y) (*-rule-down z y x)) z
+              :dependencies (list x y))
              z))))
 
 (defun /v2 (x y)
@@ -4546,7 +6607,17 @@ Otherwise returns the value of X."
              (attach-noticer!
               #'(lambda () (*-rule-up x y z) (*-rule-down x z y)) y)
              (attach-noticer!
-              #'(lambda () (*-rule-up x y z) (*-rule-down x y z)) z)
+              #'(lambda ()
+                  ;; NOTE: We do not know whether the quotient Z
+                  ;; will be part of the final `solution' form,
+                  ;; so we cannot unilaterally force Y to be
+                  ;; non-zero without breaking backwards-compatibility
+                  ;; with classic Screamer.
+                  ;; If Z *does* ever try to constrain Y, we can
+                  ;; add this constraint as well.
+                  (restrict-enumerated-antidomain! y '(0))
+                  (*-rule-up x y z) (*-rule-down x y z)) z
+              :dependencies (list x y))
              z))))
 
 (defun minv2 (x y)
@@ -4562,7 +6633,8 @@ Otherwise returns the value of X."
              (attach-noticer!
               #'(lambda () (min-rule-up z x y) (min-rule-down z x y)) y)
              (attach-noticer!
-              #'(lambda () (min-rule-down z x y) (min-rule-down z y x)) z)
+              #'(lambda () (min-rule-down z x y) (min-rule-down z y x)) z
+              :dependencies (list x y))
              z))))
 
 (defun maxv2 (x y)
@@ -4578,66 +6650,67 @@ Otherwise returns the value of X."
              (attach-noticer!
               #'(lambda () (max-rule-up z x y) (max-rule-down z x y)) y)
              (attach-noticer!
-              #'(lambda () (max-rule-down z x y) (max-rule-down z y x)) z)
+              #'(lambda () (max-rule-down z x y) (max-rule-down z y x)) z
+              :dependencies (list x y))
              z))))
 
 ;;; Lifted Type Functions (KNOWN? optimized)
 
 (defun known?-integerpv (x)
   (let ((x (value-of x)))
-    (typecase x
+    (etypecase x
       (integer t)
       (variable (variable-integer? x))
-      (otherwise nil))))
+      (t nil))))
 
 (defun known?-notv-integerpv (x)
   (let ((x (value-of x)))
-    (typecase x
+    (etypecase x
       (integer nil)
       (variable (variable-noninteger? x))
-      (otherwise t))))
+      (t t))))
 
 (defun known?-realpv (x)
   (let ((x (value-of x)))
-    (typecase x
+    (etypecase x
       (real t)
       (variable (variable-real? x))
-      (otherwise nil))))
+      (t nil))))
 
 (defun known?-notv-realpv (x)
   (let ((x (value-of x)))
-    (typecase x
+    (etypecase x
       (real nil)
       (variable (variable-nonreal? x))
-      (otherwise t))))
+      (t t))))
 
 (defun known?-numberpv (x)
   (let ((x (value-of x)))
-    (typecase x
+    (etypecase x
       (number t)
       (variable (variable-number? x))
-      (otherwise nil))))
+      (t nil))))
 
 (defun known?-notv-numberpv (x)
   (let ((x (value-of x)))
-    (typecase x
+    (etypecase x
       (number nil)
       (variable (variable-nonnumber? x))
-      (otherwise t))))
+      (t t))))
 
 (defun known?-booleanpv (x)
   (let ((x (value-of x)))
-    (typecase x
+    (etypecase x
       (boolean t)
       (variable (variable-boolean? x))
-      (otherwise nil))))
+      (t nil))))
 
 (defun known?-notv-booleanpv (x)
   (let ((x (value-of x)))
-    (typecase x
+    (etypecase x
       (boolean nil)
       (variable (variable-nonboolean? x))
-      (otherwise t))))
+      (t t))))
 
 ;;; Lifted Arithmetic Comparison Functions (Two argument KNOWN? optimized)
 
@@ -4789,7 +6862,7 @@ Otherwise returns the value of X."
   (assert!-numberpv y)
   (let ((x (variablize x))
         (y (variablize y)))
-    ;; note: Got rid of the nondeterministic version that called the
+    ;; NOTE: Got rid of the nondeterministic version that called the
     ;;       nondeterministic version of /=-RULE.
     (attach-noticer! #'(lambda () (/=-rule x y)) x)
     (attach-noticer! #'(lambda () (/=-rule x y)) y)))
@@ -4951,7 +7024,7 @@ if X is known to be non-numeric.
   (cond ((and (variable? x) (not (eq (variable-value x) x)))
          (known?-memberv (variable-value x) y))
         ((and (variable? x) (not (eq (variable-enumerated-domain x) t)))
-         ;; note: This first alternative is an optimization in case membership
+         ;; NOTE: This first alternative is an optimization in case membership
          ;;       can be determined simply through sharing relationships.
          (or (known?-memberv-internal x y)
              (every #'(lambda (element) (known?-memberv-internal element y))
@@ -4999,7 +7072,7 @@ if X is known to be non-numeric.
     ((and (variable? x) (not (eq (variable-value x) x)))
      (known?-notv-memberv (variable-value x) y))
     ((and (variable? x) (not (eq (variable-enumerated-domain x) t)))
-     ;; note: This first alternative is an optimization in case membership
+     ;; NOTE: This first alternative is an optimization in case membership
      ;;       can be determined simply through sharing relationships.
      (or (known?-notv-memberv-internal x y)
          (every #'(lambda (element) (known?-notv-memberv-internal element y))
@@ -5085,7 +7158,8 @@ vector."
               #'(lambda ()
                   (cond ((variable-true? z) (assert!-memberv x sequence))
                         ((variable-false? z) (assert!-notv-memberv x sequence))))
-              z)
+              z
+              :dependencies (list x))
              z))))
 
 ;;; Lifted Arithmetic Comparison Functions (Two argument optimized)
@@ -5112,7 +7186,8 @@ vector."
               #'(lambda ()
                   (cond ((variable-true? z) (assert!-=v2 x y))
                         ((variable-false? z) (assert!-/=v2 x y))))
-              z)
+              z
+              :dependencies (list x y))
              z))))
 
 (defun <=v2 (x y)
@@ -5137,7 +7212,8 @@ vector."
               #'(lambda ()
                   (cond ((variable-true? z) (assert!-<=v2 x y))
                         ((variable-false? z) (assert!-<v2 y x))))
-              z)
+              z
+              :dependencies (list x y))
              z))))
 
 (defun <v2 (x y)
@@ -5162,7 +7238,8 @@ vector."
               #'(lambda ()
                   (cond ((variable-true? z) (assert!-<v2 x y))
                         ((variable-false? z) (assert!-<=v2 y x))))
-              z)
+              z
+              :dependencies (list x y))
              z))))
 
 (defun /=v2 (x y)
@@ -5187,7 +7264,8 @@ vector."
               #'(lambda ()
                   (cond ((variable-true? z) (assert!-/=v2 x y))
                         ((variable-false? z) (assert!-=v2 x y))))
-              z)
+              z
+              :dependencies (list x y))
              z))))
 
 ;;; Lifted NOTV, ANDV and ORV
@@ -5218,7 +7296,8 @@ boolean."
                 #'(lambda ()
                     (cond ((variable-true? z) (restrict-false! x))
                           ((variable-false? z) (restrict-true! x))))
-                z)
+                z
+                :dependencies (list x))
                z)))))
 
 (defun andv-internal (xs)
@@ -5232,16 +7311,17 @@ boolean."
             ((zerop count) t)
             ((= count 1) (first xs))
             (t (let ((z (a-booleanv)))
-                 (attach-noticer!-internal
+                 (attach-noticer!
                   #'(lambda ()
                       (cond ((variable-true? z) (dolist (x xs) (restrict-true! x)))
                             ((and (= count 1) (variable-false? z))
                              (dolist (x xs)
                                (unless (variable-true? x) (restrict-false! x))))))
-                  z)
+                  z
+                  :dependencies xs)
                  (dolist (x xs)
                    (let ((x x))
-                     (attach-noticer!-internal
+                     (attach-noticer!
                       #'(lambda ()
                           (cond ((variable-false? x) (restrict-false! z))
                                 ((variable-true? x)
@@ -5312,7 +7392,7 @@ arguments. Secondly, any non-boolean argument causes it to fail."
             ((zerop count) nil)
             ((= count 1) (first xs))
             (t (let ((z (a-booleanv)))
-                 (attach-noticer!-internal
+                 (attach-noticer!
                   #'(lambda ()
                       (cond ((variable-false? z)
                              (dolist (x xs) (restrict-false! x)))
@@ -5322,7 +7402,7 @@ arguments. Secondly, any non-boolean argument causes it to fail."
                   z)
                  (dolist (x xs)
                    (let ((x x))
-                     (attach-noticer!-internal
+                     (attach-noticer!
                       #'(lambda ()
                           (cond ((variable-true? x) (restrict-true! z))
                                 ((variable-false? x)
@@ -5465,7 +7545,8 @@ arguments. Secondly, any non-boolean argument causes it to fail."
                (if (= lower (variable-upper-bound z))
                    (dolist (x xs)
                      (unless (variable-true? x) (restrict-false! x)))))
-           z)
+           z
+           :dependencies xs)
           (dolist (x xs)
             (let ((x x))
               (attach-noticer!
@@ -5506,7 +7587,7 @@ V and arguments are mutually constrained:
              (variable-lower-bound variable)
              (variable-upper-bound variable)))))
 
-;;; note: SOLUTION, LINEAR-FORCE and STATIC-ORDERING were moved here to be
+;;; NOTE: SOLUTION, LINEAR-FORCE and STATIC-ORDERING were moved here to be
 ;;;       before KNOWN?-CONSTRAINT to avoid forward references to
 ;;;       nondeterministic functions.
 
@@ -5537,7 +7618,8 @@ following alternatives provided with Screamer:
 Future implementation of Screamer may provide additional forcing and ordering
 functions."
   (funcall-nondeterministic
-   (value-of ordering-force-function) (variables-in (value-of arguments)))
+   (value-of ordering-force-function)
+   (variables-in (value-of arguments)))
   (apply-substitution arguments))
 
 (defun linear-force (x)
@@ -5568,32 +7650,33 @@ The order in which the nondeterministic alternatives are tried is left
 unspecified to give future implementations leeway in incorporating heuristics
 in the process of determining a good search order."
   (let ((variable (value-of x)))
-    (if (variable? variable)
-        (restrict-value!
-         variable
-         (cond ((not (eq (variable-enumerated-domain variable) t))
-                (a-member-of (variable-enumerated-domain variable)))
-               ((variable-integer? variable)
-                (if (variable-lower-bound variable)
-                    (if (variable-upper-bound variable)
-                        (an-integer-between
-                         (variable-lower-bound variable)
-                         (variable-upper-bound variable))
-                        (an-integer-above (variable-lower-bound variable)))
-                    (if (variable-upper-bound variable)
-                        (an-integer-below (variable-upper-bound variable))
-                        (an-integer))))
-               (t (error "It is only possible to linear force a variable that~%~
+    (when (variable? variable)
+      (restrict-value!
+       variable
+       (cond ((not (eq (variable-enumerated-domain variable) t))
+              (a-member-of (variable-enumerated-domain variable)))
+             ((variable-integer? variable)
+              (if (variable-lower-bound variable)
+                  (if (variable-upper-bound variable)
+                      (an-integer-between
+                       (variable-lower-bound variable)
+                       (variable-upper-bound variable))
+                      (an-integer-above (variable-lower-bound variable)))
+                  (if (variable-upper-bound variable)
+                      (an-integer-below (variable-upper-bound variable))
+                      (an-integer))))
+             (t (error "It is only possible to linear force a variable that~%~
                         has a countable domain"))))))
   (value-of variable))
 
 (defun static-ordering-internal (variables force-function)
-  (if variables
-      (let ((variable (value-of (first variables))))
-        (cond ((variable? variable)
-               (funcall-nondeterministic force-function variable)
-               (static-ordering-internal variables force-function))
-              (t (static-ordering-internal (rest variables) force-function))))))
+  (when variables
+    (let ((variable (value-of (first variables))))
+      (etypecase variable
+        (variable
+         (funcall-nondeterministic force-function variable)
+         (static-ordering-internal variables force-function))
+        (t (static-ordering-internal (rest variables) force-function))))))
 
 (defun static-ordering (force-function)
   "Returns an ordering force function based on FORCE-FUNCTION.
@@ -5615,9 +7698,11 @@ Screamer currently provides two convenient force-functions, namely
 #'LINEAR-FORCE and #'DIVIDE-AND-CONQUER-FORCE though future implementations
 may provide additional ones. \(The defined Screamer protocol does not provide
 sufficient hooks for the user to define her own force functions.)"
-  ;; note: This closure will heap cons.
+  ;; NOTE: This closure will heap cons.
   (let ((force-function (value-of force-function)))
-    #'(lambda (variables) (static-ordering-internal variables force-function))))
+    #'(lambda (variables)
+        ;; Force the dependencies and then the target variables
+        (static-ordering-internal (get-variable-dependency-closure variables) force-function))))
 
 (defun known?-constraint (f polarity? x)
   (let ((f (value-of f)))
@@ -5637,7 +7722,7 @@ sufficient hooks for the user to define her own force functions.)"
            t))))
 
 (defun propagate-gfc (predicate polarity? variables unassigned-variable)
-  ;; note: UNASSIGNED-VARIABLE must be a variable which is not bound and
+  ;; NOTE: UNASSIGNED-VARIABLE must be a variable which is not bound and
   ;;       all of the VARIABLES except the UNASSIGNED-VARIABLE must be bound.
   (let ((unassigned-variable (value-of unassigned-variable)))
     ;; There is no way to propagate a value to a variable that doesn't have an
@@ -5645,44 +7730,44 @@ sufficient hooks for the user to define her own force functions.)"
     (if (and (not (eq (variable-enumerated-domain unassigned-variable) t))
              (not (null (rest (variable-enumerated-domain
                                unassigned-variable)))))
-        ;; note: Could do less consing if had LOCAL DELETE-IF-NOT.
-        ;; note: Consing.
+        ;; NOTE: Could do less consing if had LOCAL DELETE-IF-NOT.
+        ;; NOTE: Consing.
         (let* ((variable-values (mapcar #'value-of variables))
                (new-enumerated-domain
-                (if polarity?
-                    (remove-if-not
-                     #'(lambda (value)
-                         (apply predicate
-                                ;; note: Consing.
-                                (mapcar #'(lambda (variable variable-value)
-                                            (if (eq variable unassigned-variable)
-                                                value
-                                                variable-value))
-                                        variables
-                                        variable-values)))
-                     (variable-enumerated-domain unassigned-variable))
-                    (remove-if
-                     #'(lambda (value)
-                         (apply predicate
-                                ;; note: Consing.
-                                (mapcar #'(lambda (variable variable-value)
-                                            (if (eq variable unassigned-variable)
-                                                value
-                                                variable-value))
-                                        variables
-                                        variable-values)))
-                     (variable-enumerated-domain unassigned-variable)))))
+                 (if polarity?
+                     (remove-if-not
+                      #'(lambda (value)
+                          (apply predicate
+                                 ;; NOTE: Consing.
+                                 (mapcar #'(lambda (variable variable-value)
+                                             (if (eq variable unassigned-variable)
+                                                 value
+                                                 variable-value))
+                                         variables
+                                         variable-values)))
+                      (variable-enumerated-domain unassigned-variable))
+                     (remove-if
+                      #'(lambda (value)
+                          (apply predicate
+                                 ;; NOTE: Consing.
+                                 (mapcar #'(lambda (variable variable-value)
+                                             (if (eq variable unassigned-variable)
+                                                 value
+                                                 variable-value))
+                                         variables
+                                         variable-values)))
+                      (variable-enumerated-domain unassigned-variable)))))
+          (list variable-values)
           (if (set-enumerated-domain! unassigned-variable new-enumerated-domain)
               (run-noticers unassigned-variable))))))
 
 (defun a-tuple (variables variable value)
-  (if (null variables)
-      nil
-      (cons (cond ((eq (first variables) variable) value)
-                  ((variable? (first variables))
-                   (a-member-of (variable-enumerated-domain (first variables))))
-                  (t (first variables)))
-            (a-tuple (rest variables) variable value))))
+  (unless (null variables)
+    (cons (cond ((eq (first variables) variable) value)
+                       ((variable? (first variables))
+                        (a-member-of (variable-enumerated-domain (first variables))))
+                       (t (first variables)))
+                 (a-tuple (rest variables) variable value))))
 
 (defun propagate-ac (predicate polarity? variables)
   (unless (some #'(lambda (variable)
@@ -5690,24 +7775,18 @@ sufficient hooks for the user to define her own force functions.)"
                          (eq (variable-enumerated-domain variable) t)))
                 variables)
     (dolist (variable variables)
-      ;; note: Could do less consing if had LOCAL DELETE-IF-NOT.
-      (if (variable? variable)
-          (let ((new-enumerated-domain
+      ;; NOTE: Could do less consing if had LOCAL DELETE-IF-NOT.
+      (when (variable? variable)
+        (let* ((pred-func #'(lambda (value)
+                              (possibly?
+                                ;; NOTE: Consing.
+                                (apply predicate (a-tuple variables variable value)))))
+               (new-enumerated-domain
                  (if polarity?
-                     (remove-if-not
-                      #'(lambda (value)
-                          (possibly?
-                            ;; note: Consing.
-                            (apply predicate (a-tuple variables variable value))))
-                      (variable-enumerated-domain variable))
-                     (remove-if
-                      #'(lambda (value)
-                          (possibly?
-                            ;; note: Consing.
-                            (apply predicate (a-tuple variables variable value))))
-                      (variable-enumerated-domain variable)))))
-            (if (set-enumerated-domain! variable new-enumerated-domain)
-                (run-noticers variable)))))))
+                     (remove-if-not pred-func (variable-enumerated-domain variable))
+                     (remove-if pred-func (variable-enumerated-domain variable)))))
+          (if (set-enumerated-domain! variable new-enumerated-domain)
+              (run-noticers variable)))))))
 
 (defun assert!-constraint-gfc (predicate polarity? variables)
   (let ((predicate (value-of predicate))
@@ -5721,7 +7800,7 @@ sufficient hooks for the user to define her own force functions.)"
            function"))
     (dolist (variable variables)
       (unless (bound? variable)
-        (if unassigned-variable (setf multiple-unassigned-variables? t))
+        (when unassigned-variable (setf multiple-unassigned-variables? t))
         (setf unassigned-variable variable)))
     (cond
       (multiple-unassigned-variables?
@@ -5752,7 +7831,7 @@ sufficient hooks for the user to define her own force functions.)"
        ;; The case where all but one of the variables are bound
        (propagate-gfc predicate polarity? variables unassigned-variable))
       ;; The case where all variables are bound
-      ;; note: Consing.
+      ;; NOTE: Consing.
       (t (unless (if polarity?
                      (apply predicate (mapcar #'value-of variables))
                      (not (apply predicate (mapcar #'value-of variables))))
@@ -5849,9 +7928,16 @@ restricted to be consistent with other arguments."
     (unless (functionp f)
       (error "The first argument to APPLYV must be a deterministic function"))
     (let ((arguments (arguments-for-applyv x xs)))
-      (if (every #'bound? arguments)
+      (if (or
+           ;; All arguments are bound
+           (every #'bound? arguments)
+           ;; TODO: Figure out how to mark functions as able to handle variable arguments
+           ;; Hardcoded example condition:
+           ;; (member f (list '+v #'+v))
+           )
           (apply f (mapcar #'value-of arguments))
           (let ((z (make-variable)))
+            (attach-noticer! nil z :dependencies (variables-in arguments))
             (assert!-constraint
              #'(lambda (&rest x) (equal (first x) (apply f (rest x))))
              t
@@ -5859,117 +7945,19 @@ restricted to be consistent with other arguments."
             (dolist (argument arguments)
               (attach-noticer!
                #'(lambda ()
-                   (if (every #'bound? arguments)
-                       (assert!-equalv z (apply f (mapcar #'value-of arguments)))))
+                   (when (every #'bound? arguments)
+                     (assert!-equalv z (apply f (mapcar #'value-of arguments)))))
                argument))
             z)))))
-
-;;; Lifted EQUALV
-
-(defun known?-equalv (x y)
-  (or (eql x y)
-      (cond ((variable? x)
-             (and (not (eq (variable-value x) x))
-                  (known?-equalv (variable-value x) y)))
-            ((variable? y)
-             (and (not (eq (variable-value y) y))
-                  (known?-equalv x (variable-value y))))
-            (t (and (consp x)
-                    (consp y)
-                    (known?-equalv (car x) (car y))
-                    (known?-equalv (cdr x) (cdr y)))))))
-
-(defun assert!-equalv (x y)
-  (unless (eql x y)
-    (cond ((variable? x)
-           (cond ((not (eq (variable-value x) x))
-                  (assert!-equalv (variable-value x) y))
-                 ((variable? y)
-                  (if (eq (variable-value y) y)
-                      (share! x y)
-                      (assert!-equalv x (variable-value y))))
-                 (t (restrict-value! x y))))
-          ((variable? y)
-           (if (eq (variable-value y) y)
-               (restrict-value! y x)
-               (assert!-equalv x (variable-value y))))
-          ((and (consp x) (consp y))
-           (assert!-equalv (car x) (car y))
-           (assert!-equalv (cdr x) (cdr y)))
-          (t (fail)))))
-
-(defun known?-notv-equalv (x y) (one-value (progn (assert!-equalv x y) nil) t))
-
-(defun assert!-notv-equalv (x y)
-  ;; note: Can be made more efficient so that if you later find out that
-  ;;       X and Y are KNOWN?-NUMBERPV you can then ASSERT!-/=V2.
-  (if (known?-equalv x y) (fail))
-  (unless (known?-notv-equalv x y)
-    (let ((x (variablize x))
-          (y (variablize y)))
-      (attach-noticer! #'(lambda () (if (known?-equalv x y) (fail))) x)
-      (attach-noticer! #'(lambda () (if (known?-equalv x y) (fail))) y))))
-
-(defun equalv (x y)
-  "Returns T if the aggregate object X is known to equal the aggregate object
-Y, NIL if the aggregate object X is known not to equal the aggregate object Y,
-and a new boolean variable V if it is not known whether or not X equals Y when
-EQUALV is called.
-
-The values of X, Y and V are mutually constraints via noticers so that V
-equals T if and only if X is known to equal Y and V equals NIL if and only if
-X is known not to equal Y.
-
-Noticers are attached to V as well as to all variables nested in both in X and
-Y. When the noticers attached to variables nested in X and Y detect that X is
-known to equal Y they restrict V to equal T. Likewise, when the noticers
-attached to variables nested in X and Y detect that X is known not to equal Y
-they restrict V to equal NIL.
-
-Furthermore, if V later becomes known to equal T then X and Y are unified.
-Likewise, if V later becomes known to equal NIL then X and Y are restricted to
-not be equal. This is accomplished by attaching noticers to the variables
-nested in X and Y which detect when X becomes equal to Y and fail.
-
-The expression \(KNOWN? (EQUALV X Y)) is analogous to the extra-logical predicate
-`==' typically available in Prolog.
-
-The expression \(KNOWN? (NOTV (EQUALV X Y))) is analogous to the extra-logical
-predicate `\\=' typically available in Prolog.
-
-The expression \(ASSERT! (EQUALV X Y)) is analogous to Prolog unification.
-
-The expression \(ASSERT! (NOTV (EQUALV X Y))) is analogous to the
-disunification operator available in Prolog-II."
-  ;; note: Can be made more efficient and return an AND tree of individual
-  ;;       constraints needed to make EQUALV true. This can be done also for
-  ;;       the KNOWN? and ASSERT! versions.
-  (cond ((known?-equalv x y) t)
-        ((known?-notv-equalv x y) nil)
-        (t (let ((x (variablize x))
-                 (y (variablize y))
-                 (z (a-booleanv)))
-             (attach-noticer!
-              #'(lambda ()
-                  (cond ((known?-equalv x y) (restrict-true! z))
-                        ((known?-notv-equalv x y) (restrict-false! z))))
-              x)
-             (attach-noticer!
-              #'(lambda ()
-                  (cond ((known?-equalv x y) (restrict-true! z))
-                        ((known?-notv-equalv x y) (restrict-false! z))))
-              y)
-             (attach-noticer!
-              #'(lambda ()
-                  (cond ((variable-true? z) (assert!-equalv x y))
-                        ((variable-false? z) (assert!-notv-equalv x y))))
-              z)
-             z))))
 
 ;;; Lifted Arithmetic Functions
 
 (defun +v-internal (xs)
-  (if (null xs) 0 (+v2 (first xs) (+v-internal (rest xs)))))
+  (cond ((null xs) 0)
+        ((= 1 (length xs))
+         (assert!-numberpv (first xs))
+         (first xs))
+        (t (+v2 (first xs) (+v-internal (rest xs))))))
 
 (defun +v (&rest xs)
   "Constrains its arguments to be numbers. Returns 0 if called with no
@@ -5977,6 +7965,9 @@ arguments. If called with a single argument, returns its value. If called with
 more than two arguments, behaves as nested sequence of two-argument calls:
 
   \(+V X1 X2 ... Xn) = \(+V X1 (+V X2 (+V ...)))
+
+If any arguments are `eql' to each other, they are merged into a single
+`*v' form  to reduce the chance of an infinite search in `solution'.
 
 When called with two arguments, if both arguments are bound, returns the sum
 of their values. If either argument is known to be zero, returns the value of
@@ -5998,7 +7989,17 @@ the remaining argument. Otherwise returns number variable V.
 
 Note: Numeric contagion rules of Common Lisp are not applied if either
 argument equals zero."
-  (+v-internal xs))
+  (let* ((uniques (sort (remove-duplicates xs)
+                        ;; Put bound values first
+                        (serapeum:op (and (bound? _) (not (bound? _))))))
+         (counts (mapcar (rcurry #'count xs) uniques))
+         (new-xs nil))
+    (declare (dynamic-extent uniques counts))
+    (dotimes (i (length uniques))
+      (let ((c (nth i counts))
+            (x (nth i uniques)))
+        (push (*v x c) new-xs)))
+    (+v-internal new-xs)))
 
 (defun -v-internal (x xs)
   (if (null xs) x (-v-internal (-v2 x (first xs)) (rest xs))))
@@ -6033,7 +8034,7 @@ X1. Otherwise returns number variable V.
     to be a real, V is constrained to be non-real.
 
 Note: Numeric contagion rules of Common Lisp are not applied if X2 equals zero."
-  (if (null xs) (-v2 0 x) (-v-internal x xs)))
+  (if (null xs) (-v2 0 x) (-v-internal x (list (apply #'+v xs)))))
 
 (defun *v-internal (xs)
   (if (null xs) 1 (*v2 (first xs) (*v-internal (rest xs)))))
@@ -6518,6 +8519,426 @@ restrictions and fail when any assertion causes X1 to be known to be equal to
 X2."
   (/=v-internal x xs))
 
+;;; == for as close to proper unification as Screamer currently supports
+;;; Effectively a Screamer analogue of equalpv
+(defun known?-==v2-variable (x y)
+  (s:nest
+   (or (equalp x y))
+   (cond
+     ((and (variable-real? x)
+           (variable-real? y))
+      (and (known?-<=v2 x y)
+           (known?-<=v2 y x))))
+   ((and (ground? x)
+         (ground? y)))
+   (let ((x (variable-value x))
+         (y (variable-value y))))
+   (cond ((and (consp x) (consp y))
+          (and (known?-==v2 (car x) (car y))
+               (known?-==v2 (cdr x) (cdr y))))
+         ((and x y (s:sequencep x) (s:sequencep y)
+               (= (length x) (length y)))
+          (every #'known?-==v2 x y))
+         (t (equalp x y)))))
+
+(defun known?-/==v2-variable (x y)
+  (let ((xv (value-of x))
+        (yv (value-of y)))
+    (cond ((and (variable-real? x)
+                (variable-real? y))
+           (or (known?-<v2-variable x y) (known?-<v2-variable y x)))
+          ((and (consp xv) (consp yv))
+           (and (known?-/==v2 (car xv) (car yv))
+                (known?-/==v2 (cdr xv) (cdr yv))))
+          ((and (s:sequencep xv) (s:sequencep yv)
+                xv yv ;; Make sure it's not just them being nil
+                )
+           (or (not (= (length xv) (length yv)))
+               (every #'known?-/==v2 xv yv)))
+          ;;; TODO: Make this correct when dealing with e.g. structs
+          ((and (bound? x) (bound? y)
+                (not (equalp xv yv))) t))))
+
+(defun known?-==v2-internal (x y)
+  (known?-==v2-variable (variablize x) (variablize y)))
+
+(defun known?-/==v2-internal (x y)
+  (known?-/==v2-variable (variablize x) (variablize y)))
+
+(defun known?-==v2 (x y)
+  (known?-==v2-internal x y))
+
+(defun known?-/==v2 (x y)
+  (known?-/==v2-internal x y))
+
+(defun known?-==v-internal (x xs)
+  (if (null xs)
+      t
+      (and (known?-==v2 x (first xs))
+           (known?-==v-internal (first xs) (rest xs)))))
+
+(defun known?-==v (x &rest xs) (known?-==v-internal x xs))
+
+(defun known?-/==v-internal (x xs)
+  (if (null xs)
+      t
+      (and (known?-/==v2 x (first xs))
+           (known?-/==v-internal x (rest xs))
+           (known?-/==v-internal (first xs) (rest xs)))))
+
+(defun known?-/==v (x &rest xs) (known?-/==v-internal x xs))
+
+(defun ==-rule (x y)
+  (when (known?-/==v2 x y) (fail))
+  (when (and (variable-real? x) (variable-real? y))
+    (restrict-bounds! x (variable-lower-bound y) (variable-upper-bound y))
+    (restrict-bounds! y (variable-lower-bound x) (variable-upper-bound x)))
+  (let ((xv (when (bound? x) (value-of x)))
+        (yv (when (bound? y) (value-of y))))
+    (s:nest
+     (cond ((and (consp xv)
+                 (consp yv))
+            (==-rule (variablize (car xv))
+                     (variablize (car yv)))
+            (==-rule (variablize (cdr xv))
+                     (variablize (cdr yv))))
+           ((and (s:sequencep xv) (s:sequencep yv)
+                 xv yv ;; Make sure it's not just them being nil
+                 )
+            (map nil (lambda (a b) (==-rule (variablize a)
+                                            (variablize b)))
+                 xv yv)))
+     (t)
+     (let ((xdom (cond
+                   ((and (variable? x)
+                         (subtypep (type-of (variable-enumerated-domain x)) 'list))
+                    (variable-enumerated-domain x))
+                   ((bound? x) (list (value-of x)))
+                   (t nil)))
+           (ydom (cond
+                   ((and (variable? y)
+                         (subtypep (type-of (variable-enumerated-domain y)) 'list))
+                    (variable-enumerated-domain y))
+                   ((bound? y) (list (value-of y)))
+                   (t nil)))))
+     (cond ((and (bound? y) (not xdom))
+            (set-enumerated-domain! x ydom))
+           ((and (bound? x) (not ydom))
+            (set-enumerated-domain! y xdom)))
+     (t)
+     (when (and xdom ydom
+                (or (variable? x) (variable? y))))
+     (let ((joined (intersection xdom ydom :test #'equal))))
+     (mapc (lambda (v)
+             (when (variable? v)
+               (restrict-enumerated-domain! v joined)))
+           (list x y)))))
+
+(defun /==-rule (x y)
+  ;; NOTE: sequences are handled in assert!-/==v2
+  (labels ((block-possible-value (var val)
+             (let ((dom (variable-enumerated-domain var))
+                   (antidom (variable-enumerated-antidomain var)))
+               (if (subtypep (type-of (variable-enumerated-domain var)) 'list)
+                   (when (member (value-of val) dom)
+                     (restrict-enumerated-domain! var
+                                                  (remove (value-of val) dom)))
+                   (restrict-enumerated-antidomain! var
+                                                    (cons (value-of val) antidom))))))
+    (let ((xv (value-of x))
+          (yv (value-of y)))
+      (when (known?-==v2 x y) (fail))
+      (when (and (bound? x)
+                 (variable? y))
+        (block-possible-value y xv))
+      (when (and (bound? y)
+                 (variable? x))
+        (block-possible-value x yv)))))
+
+(defun assert!-==v2 (x y)
+  (let ((x (variablize x))
+        (y (variablize y)))
+    (attach-noticer! #'(lambda () (==-rule x y)) x)
+    (attach-noticer! #'(lambda () (==-rule x y)) y)))
+
+(defun assert!-==v-internal (x xs)
+  (unless (null xs)
+    (assert!-==v2 x (first xs))
+    (assert!-==v-internal (first xs) (rest xs))))
+
+(defun assert!-==v (x &rest xs) (assert!-==v-internal x xs))
+
+(defun assert!-/==v2 (x y)
+  (let ((xv (value-of x))
+        (yv (value-of y)))
+    (cond
+      ((and (bound? x) (bound? y)
+            (s:sequencep xv) (s:sequencep yv))
+       (let ((known-mismatch nil)
+             (a-variables nil)
+             (b-variables nil))
+         (iter:iter
+           (iter:for a in-sequence xv)
+           (iter:for b in-sequence yv)
+           (if (or (not (bound? a))
+                   (not (bound? b)))
+               (progn
+                 (push a a-variables)
+                 (push b b-variables))
+               (unless (equalp (value-of a) (value-of b))
+                 (setf known-mismatch t)
+                 (return nil))))
+         (unless known-mismatch
+           (assert!-false
+            ;; Some matching element is equal
+            (apply #'andv
+                   (mapcar #'==v
+                           a-variables
+                           b-variables))))))
+      (t (let ((x (variablize x))
+               (y (variablize y)))
+           (attach-noticer! #'(lambda () (/==-rule x y)) x)
+           (attach-noticer! #'(lambda () (/==-rule x y)) y))))))
+
+(defun assert!-/==v-internal (x xs)
+  (unless (null xs)
+    (assert!-/==v2 x (first xs))
+    (assert!-/==v-internal (first xs) (rest xs))))
+
+(defun assert!-/==v (x &rest xs) (assert!-/==v-internal x xs))
+
+(defun ==v2 (x y)
+  (cond ((known?-==v2-internal x y) t)
+        ((known?-/==v2-internal x y) nil)
+        (t (let ((x (variablize x))
+                 (y (variablize y))
+                 (z (a-booleanv)))
+             (attach-noticer!
+              #'(lambda ()
+                  (cond ((known?-==v2-variable x y) (restrict-true! z))
+                        ((known?-/==v2-variable x y) (restrict-false! z))))
+              x)
+             (attach-noticer!
+              #'(lambda ()
+                  (cond ((known?-==v2-variable x y) (restrict-true! z))
+                        ((known?-/==v2-variable x y) (restrict-false! z))))
+              y)
+             (attach-noticer!
+              #'(lambda ()
+                  (cond ((variable-true? z) (assert!-==v2 x y))
+                        ((variable-false? z) (assert!-/==v2 x y))))
+              z)
+             z))))
+
+(defun /==v2 (x y)
+  (cond ((known?-/==v2-internal x y) t)
+        ((known?-==v2-internal x y) nil)
+        (t (let ((x (variablize x))
+                 (y (variablize y))
+                 (z (a-booleanv)))
+             (attach-noticer!
+              #'(lambda ()
+                  (cond ((known?-/==v2-variable x y) (restrict-true! z))
+                        ((known?-==v2-variable x y) (restrict-false! z))))
+              x)
+             (attach-noticer!
+              #'(lambda ()
+                  (cond ((known?-/==v2-variable x y) (restrict-true! z))
+                        ((known?-==v2-variable x y) (restrict-false! z))))
+              y)
+             (attach-noticer!
+              #'(lambda ()
+                  (cond ((variable-true? z) (assert!-/==v2 x y))
+                        ((variable-false? z) (assert!-==v2 x y))))
+              z)
+             z))))
+
+(defun ==v-internal (x xs)
+  (if (null xs)
+      t
+      (andv (==v2 x (first xs))
+            (==v-internal (first xs) (rest xs)))))
+
+(defun ==v (x &rest xs)
+  "An extension of `=v' to work on most atoms by using `equal' to check equality."
+  (==v-internal x xs))
+
+(defun /==v-internal (x xs)
+  (if (null xs)
+      t
+      (andv (/==v2 x (first xs))
+            (/==v-internal x (rest xs))
+            (/==v-internal (first xs) (rest xs)))))
+
+(defun /==v (x &rest xs)
+  "The inverse of `==v'"
+  (/==v-internal x xs))
+
+(cl:defun == (a &rest xs)
+  (iter:iter (iter:for x in xs)
+    (when (not (equalp a x))
+      (return nil))
+    (iter:finally (return t))))
+(cl:defun /== (a &rest xs) (not (apply #'== a xs)))
+
+(cl:defun all-different (li &key (test #'equal))
+  (if (null (cdr li))
+      t
+      (iter:iter
+        (iter:for i in li)
+        ;; Return nil if there is a duplicate
+        (when (member i l :test test)
+          (return nil))
+        ;; Track previous values
+        (iter:collect i into l)
+        (iter:finally (return t)))))
+
+(defun all-differentv (inp)
+  "Functionally the same as (apply #'/=v inp), but faster.
+Works on nested sequences which potentially contain variables, e.g. (all-differentv '((1 2) (2 3))."
+  (let* ((val-diff-func (cond
+                          ((every #'known?-numberpv inp)
+                           #'/=v)
+                          (t #'/==v)))
+         (seq-diff-func (lambda (a b) (notv (equalv a b))))
+         (diff-func (lambda (a b)
+                      (funcall (if (or (subtypep (type-of a) 'sequence)
+                                       (subtypep (type-of b) 'sequence))
+                                   seq-diff-func
+                                   val-diff-func)
+                               a b))))
+    (apply #'andv
+           (mapcon
+            (lambda (xs)
+              (when (cdr xs)
+                (mapcar
+                 (curry diff-func (car xs))
+                 (cdr xs))))
+            (coerce inp 'list)))))
+
+;;; Lifted EQUALV
+
+(defun known?-equalv (x y)
+  (or (eql x y)
+      (cond ((variable? x)
+             (and (not (eq (variable-value x) x))
+                  (known?-equalv (variable-value x) y)))
+            ((variable? y)
+             (and (not (eq (variable-value y) y))
+                  (known?-equalv x (variable-value y))))
+            ((and (consp x) (consp y))
+             (known?-equalv (car x) (car y))
+             (known?-equalv (cdr x) (cdr y)))
+            ((and (s:sequencep x) (s:sequencep y) (= (length x) (length y)))
+             (every #'known?-equalv x y))
+            ((and (arrayp x) (arrayp y) (equal (array-dimensions x) (array-dimensions y)))
+             ;; If they have the same shape, equate each element
+             (every (lambda (idx) (known?-equalv (row-major-aref x idx) (row-major-aref y idx)))
+                    (iota (array-total-size x))))
+            ((and (hash-table-p x) (hash-table-p y) (equal (hash-table-keys x) (hash-table-keys y)))
+             ;; If they have the same keys, equate the value of each key
+             (every (lambda (k) (known?-equalv (gethash k x) (gethash k y))) (hash-table-keys x)))
+            (t (equal x y)))))
+
+(defun assert!-equalv (x y)
+  (unless (eql x y)
+    (cond ((variable? x)
+           (cond ((not (eq (variable-value x) x))
+                  (assert!-equalv (variable-value x) y))
+                 ((variable? y)
+                  (if (eq (variable-value y) y)
+                      (share! x y)
+                      (assert!-equalv x (variable-value y))))
+                 (t (restrict-value! x y))))
+          ((variable? y)
+           (if (eq (variable-value y) y)
+               (restrict-value! y x)
+               (assert!-equalv x (variable-value y))))
+          ((and (consp x) (consp y))
+           (assert!-equalv (car x) (car y))
+           (assert!-equalv (cdr x) (cdr y)))
+          ((and (s:sequencep x) (s:sequencep y) (= (length x) (length y)))
+           (cl:map nil #'assert!-equalv x y))
+          ((and (arrayp x) (arrayp y) (equal (array-dimensions x) (array-dimensions y)))
+           ;; If they have the same shape, assert every element of each array to be equalv.
+           (cl:map nil (lambda (idx) (assert!-equalv (row-major-aref x idx) (row-major-aref y idx))) (iota (array-total-size x))))
+          ((and (hash-table-p x) (hash-table-p y) (equal (hash-table-keys x) (hash-table-keys y)))
+           ;; If they have the same keys, assert every element of each hash table to be the same
+           (cl:map nil (lambda (k) (assert!-equalv (gethash k x) (gethash k y))) (hash-table-keys x)))
+          (t (fail)))))
+
+(defun known?-notv-equalv (x y) (one-value (progn (assert!-equalv x y) nil) t))
+
+(defun assert!-notv-equalv (x y)
+  (cond
+    ((known?-equalv x y) (fail))
+    ((not (known?-notv-equalv x y))
+     (let* ((x (variablize x))
+            (y (variablize y))
+            (noticer #'(lambda ()
+                         (cond ((and (known?-numberpv x)
+                                     (known?-numberpv y))
+                                (/=-rule x y))
+                               ((known?-equalv x y) (fail))))))
+       (attach-noticer! noticer x)
+       (attach-noticer! noticer y)))))
+
+(defun equalv (x y)
+  "Returns T if the aggregate object X is known to equal the aggregate object
+Y, NIL if the aggregate object X is known not to equal the aggregate object Y,
+and a new boolean variable V if it is not known whether or not X equals Y when
+EQUALV is called.
+
+The values of X, Y and V are mutually constraints via noticers so that V
+equals T if and only if X is known to equal Y and V equals NIL if and only if
+X is known not to equal Y.
+
+Noticers are attached to V as well as to all variables nested in both in X and
+Y. When the noticers attached to variables nested in X and Y detect that X is
+known to equal Y they restrict V to equal T. Likewise, when the noticers
+attached to variables nested in X and Y detect that X is known not to equal Y
+they restrict V to equal NIL.
+
+Furthermore, if V later becomes known to equal T then X and Y are unified.
+Likewise, if V later becomes known to equal NIL then X and Y are restricted to
+not be equal. This is accomplished by attaching noticers to the variables
+nested in X and Y which detect when X becomes equal to Y and fail.
+
+The expression \(KNOWN? (EQUALV X Y)) is analogous to the extra-logical predicate
+`==' typically available in Prolog.
+
+The expression \(KNOWN? (NOTV (EQUALV X Y))) is analogous to the extra-logical
+predicate `\\=' typically available in Prolog.
+
+The expression \(ASSERT! (EQUALV X Y)) is analogous to Prolog unification.
+
+The expression \(ASSERT! (NOTV (EQUALV X Y))) is analogous to the
+disunification operator available in Prolog-II."
+  ;; NOTE: Can be made more efficient and return an AND tree of individual
+  ;;       constraints needed to make EQUALV true. This can be done also for
+  ;;       the KNOWN? and ASSERT! versions.
+  (cond ((known?-equalv x y) t)
+        ((known?-notv-equalv x y) nil)
+        (t (let ((x (variablize x))
+                 (y (variablize y))
+                 (z (a-booleanv)))
+             (attach-noticer!
+              #'(lambda ()
+                  (cond ((known?-equalv x y) (restrict-true! z))
+                        ((known?-notv-equalv x y) (restrict-false! z))))
+              x)
+             (attach-noticer!
+              #'(lambda ()
+                  (cond ((known?-equalv x y) (restrict-true! z))
+                        ((known?-notv-equalv x y) (restrict-false! z))))
+              y)
+             (attach-noticer!
+              #'(lambda ()
+                  (cond ((variable-true? z) (assert!-equalv x y))
+                        ((variable-false? z) (assert!-notv-equalv x y))))
+              z)
+             z))))
+
 ;;; The Optimizer Macros for ASSERT!, KNOWN? and DECIDE
 
 (defun known?-true (x) (assert!-booleanpv x) (eq (value-of x) t))
@@ -6531,49 +8952,49 @@ X2."
               (= (length form) 2))
          (transform-known? (second form) (not polarity?)))
         ((eq (first form) 'andv)
-         (cons (if polarity? 'and 'or)
-               (mapcar #'(lambda (form) (transform-known? form polarity?))
-                       (rest form))))
+         (cached-cons (if polarity? 'and 'or)
+                      (mapcar #'(lambda (form) (transform-known? form polarity?))
+                              (rest form))))
         ((eq (first form) 'orv)
-         (cons (if polarity? 'or 'and)
-               (mapcar #'(lambda (form) (transform-known? form polarity?))
-                       (rest form))))
+         (cached-cons (if polarity? 'or 'and)
+                      (mapcar #'(lambda (form) (transform-known? form polarity?))
+                              (rest form))))
         ((member (first form)
                  '(integerpv realpv numberpv memberv booleanpv
                    =v <v <=v >v >=v /=v funcallv applyv equalv)
                  :test #'eq)
-         (cons (cdr (assoc (first form)
-                           (if polarity?
-                               '((integerpv . known?-integerpv)
-                                 (realpv . known?-realpv)
-                                 (numberpv . known?-numberpv)
-                                 (memberv . known?-memberv)
-                                 (booleanpv . known?-booleanpv)
-                                 (=v . known?-=v)
-                                 (<v . known?-<v)
-                                 (<=v . known?-<=v)
-                                 (>v . known?->v)
-                                 (>=v . known?->=v)
-                                 (/=v . known?-/=v)
-                                 (funcallv . known?-funcallv)
-                                 (applyv . known?-applyv)
-                                 (equalv . known?-equalv))
-                               '((integerpv . known?-notv-integerpv)
-                                 (realpv . known?-notv-realpv)
-                                 (numberpv . known?-notv-numberpv)
-                                 (memberv . known?-notv-memberv)
-                                 (booleanpv . known?-notv-booleanpv)
-                                 (=v . known?-/=v)
-                                 (<v . known?->=v)
-                                 (<=v . known?->v)
-                                 (>v . known?-<=v)
-                                 (>=v . known?-<v)
-                                 (/=v . known?-=v)
-                                 (funcallv . known?-notv-funcallv)
-                                 (applyv . known?-notv-applyv)
-                                 (equalv . known?-notv-equalv)))
-                           :test #'eq))
-               (rest form)))
+         (cached-cons (cdr (assoc (first form)
+                                  (if polarity?
+                                      '((integerpv . known?-integerpv)
+                                        (realpv . known?-realpv)
+                                        (numberpv . known?-numberpv)
+                                        (memberv . known?-memberv)
+                                        (booleanpv . known?-booleanpv)
+                                        (=v . known?-=v)
+                                        (<v . known?-<v)
+                                        (<=v . known?-<=v)
+                                        (>v . known?->v)
+                                        (>=v . known?->=v)
+                                        (/=v . known?-/=v)
+                                        (funcallv . known?-funcallv)
+                                        (applyv . known?-applyv)
+                                        (equalv . known?-equalv))
+                                      '((integerpv . known?-notv-integerpv)
+                                        (realpv . known?-notv-realpv)
+                                        (numberpv . known?-notv-numberpv)
+                                        (memberv . known?-notv-memberv)
+                                        (booleanpv . known?-notv-booleanpv)
+                                        (=v . known?-/=v)
+                                        (<v . known?->=v)
+                                        (<=v . known?->v)
+                                        (>v . known?-<=v)
+                                        (>=v . known?-<v)
+                                        (/=v . known?-=v)
+                                        (funcallv . known?-notv-funcallv)
+                                        (applyv . known?-notv-applyv)
+                                        (equalv . known?-notv-equalv)))
+                                  :test #'eq))
+                      (rest form)))
         (polarity? `(known?-true ,form))
         (t `(known?-false ,form)))
       (if polarity? `(known?-true ,form) `(known?-false ,form))))
@@ -6634,40 +9055,44 @@ nested in a call to KNOWN?, are similarly transformed."
                         (rest form)))))
         ((member (first form)
                  '(integerpv realpv numberpv memberv booleanpv
-                   =v <v <=v >v >=v /=v funcallv applyv equalv)
+                   =v <v <=v >v >=v /=v funcallv applyv ==v /==v equalv)
                  :test #'eq)
-         (cons (cdr (assoc (first form)
-                           (if polarity?
-                               '((integerpv . assert!-integerpv)
-                                 (realpv . assert!-realpv)
-                                 (numberpv . assert!-numberpv)
-                                 (memberv . assert!-memberv)
-                                 (booleanpv . assert!-booleanpv)
-                                 (=v . assert!-=v)
-                                 (<v . assert!-<v)
-                                 (<=v . assert!-<=v)
-                                 (>v . assert!->v)
-                                 (>=v . assert!->=v)
-                                 (/=v . assert!-/=v)
-                                 (funcallv . assert!-funcallv)
-                                 (applyv . assert!-applyv)
-                                 (equalv . assert!-equalv))
-                               '((integerpv . assert!-notv-integerpv)
-                                 (realpv . assert!-notv-realpv)
-                                 (numberpv . assert!-notv-numberpv)
-                                 (memberv . assert!-notv-memberv)
-                                 (booleanpv . assert!-notv-booleanpv)
-                                 (=v . assert!-/=v)
-                                 (<v . assert!->=v)
-                                 (<=v . assert!->v)
-                                 (>v . assert!-<=v)
-                                 (>=v . assert!-<v)
-                                 (/=v . assert!-=v)
-                                 (funcallv . assert!-notv-funcallv)
-                                 (applyv . assert!-notv-applyv)
-                                 (equalv . assert!-notv-equalv)))
-                           :test #'eq))
-               (rest form)))
+         (cached-cons (cdr (assoc (first form)
+                                  (if polarity?
+                                      '((integerpv . assert!-integerpv)
+                                        (realpv . assert!-realpv)
+                                        (numberpv . assert!-numberpv)
+                                        (memberv . assert!-memberv)
+                                        (booleanpv . assert!-booleanpv)
+                                        (=v . assert!-=v)
+                                        (<v . assert!-<v)
+                                        (<=v . assert!-<=v)
+                                        (>v . assert!->v)
+                                        (>=v . assert!->=v)
+                                        (/=v . assert!-/=v)
+                                        (funcallv . assert!-funcallv)
+                                        (applyv . assert!-applyv)
+                                        (==v . assert!-==v)
+                                        (/==v . assert!-/==v)
+                                        (equalv . assert!-equalv))
+                                      '((integerpv . assert!-notv-integerpv)
+                                        (realpv . assert!-notv-realpv)
+                                        (numberpv . assert!-notv-numberpv)
+                                        (memberv . assert!-notv-memberv)
+                                        (booleanpv . assert!-notv-booleanpv)
+                                        (=v . assert!-/=v)
+                                        (<v . assert!->=v)
+                                        (<=v . assert!->v)
+                                        (>v . assert!-<=v)
+                                        (>=v . assert!-<v)
+                                        (/=v . assert!-=v)
+                                        (funcallv . assert!-notv-funcallv)
+                                        (applyv . assert!-notv-applyv)
+                                        (==v . assert!-/==v)
+                                        (/==v . assert!-==v)
+                                        (equalv . assert!-notv-equalv)))
+                                  :test #'eq))
+                      (rest form)))
         (polarity? `(assert!-true ,form))
         (t `(assert!-false ,form)))
       (if polarity? `(assert!-true ,form) `(assert!-false ,form))))
@@ -6709,93 +9134,97 @@ directly nested in a call to ASSERT!, are similarly transformed."
                                     (transform-decide form polarity?)))
                                (rest form))))
            (values (reduce #'append (mapcar #'first result))
-                   (cons (if polarity? 'progn 'either)
-                         (mapcar #'second result))
-                   (cons (if polarity? 'either 'progn)
-                         (mapcar #'third result)))))
+                   (cached-cons (if polarity? 'progn 'either)
+                                (mapcar #'second result))
+                   (cached-cons (if polarity? 'either 'progn)
+                                (mapcar #'third result)))))
         ((eq (first form) 'orv)
          (let ((result (mapcar #'(lambda (form)
                                    (multiple-value-list
                                     (transform-decide form polarity?)))
                                (rest form))))
            (values (reduce #'append (mapcar #'first result))
-                   (cons (if polarity? 'either 'progn)
-                         (mapcar #'second result))
-                   (cons (if polarity? 'progn 'either)
-                         (mapcar #'third result)))))
+                   (cached-cons (if polarity? 'either 'progn)
+                                (mapcar #'second result))
+                   (cached-cons (if polarity? 'progn 'either)
+                                (mapcar #'third result)))))
         ((member (first form)
                  '(integerpv realpv numberpv memberv booleanpv
-                   =v <v <=v >v >=v /=v funcallv applyv equalv)
+                   =v <v <=v >v >=v /=v funcallv applyv ==v /==v equalv)
                  :test #'eq)
          (let ((arguments (mapcar #'(lambda (argument)
                                       (declare (ignore argument))
                                       (gensym "ARGUMENT-"))
                                   (rest form))))
            (values (mapcar #'list arguments (rest form))
-                   (cons (cdr (assoc (first form)
-                                     (if polarity?
-                                         '((integerpv . assert!-integerpv)
-                                           (realpv . assert!-realpv)
-                                           (numberpv . assert!-numberpv)
-                                           (memberv . assert!-memberv)
-                                           (booleanpv . assert!-booleanpv)
-                                           (=v . assert!-=v)
-                                           (<v . assert!-<v)
-                                           (<=v . assert!-<=v)
-                                           (>v . assert!->v)
-                                           (>=v . assert!->=v)
-                                           (/=v . assert!-/=v)
-                                           (funcallv . assert!-funcallv)
-                                           (applyv . assert!-applyv)
-                                           (equalv . assert!-equalv))
-                                         '((integerpv . assert!-notv-integerpv)
-                                           (realpv . assert!-notv-realpv)
-                                           (numberpv . assert!-notv-numberpv)
-                                           (memberv . assert!-notv-memberv)
-                                           (booleanpv . assert!-notv-booleanpv)
-                                           (=v . assert!-/=v)
-                                           (<v . assert!->=v)
-                                           (<=v . assert!->v)
-                                           (>v . assert!-<=v)
-                                           (>=v . assert!-<v)
-                                           (/=v . assert!-=v)
-                                           (funcallv . assert!-notv-funcallv)
-                                           (applyv . assert!-notv-applyv)
-                                           (equalv . assert!-notv-equalv)))
-                                     :test #'eq))
-                         arguments)
-                   (cons (cdr (assoc (first form)
-                                     (if polarity?
-                                         '((integerpv . assert!-notv-integerpv)
-                                           (realpv . assert!-notv-realpv)
-                                           (numberpv . assert!-notv-numberpv)
-                                           (memberv . assert!-notv-memberv)
-                                           (booleanpv . assert!-notv-booleanpv)
-                                           (=v . assert!-/=v)
-                                           (<v . assert!->=v)
-                                           (<=v . assert!->v)
-                                           (>v . assert!-<=v)
-                                           (>=v . assert!-<v)
-                                           (/=v . assert!-=v)
-                                           (funcallv . assert!-notv-funcallv)
-                                           (applyv . assert!-notv-applyv)
-                                           (equalv . assert!-notv-equalv))
-                                         '((integerpv . assert!-integerpv)
-                                           (realpv . assert!-realpv)
-                                           (numberpv . assert!-numberpv)
-                                           (memberv . assert!-memberv)
-                                           (booleanpv . assert!-booleanpv)
-                                           (=v . assert!-=v)
-                                           (<v . assert!-<v)
-                                           (<=v . assert!-<=v)
-                                           (>v . assert!->v)
-                                           (>=v . assert!->=v)
-                                           (/=v . assert!-/=v)
-                                           (funcallv . assert!-funcallv)
-                                           (applyv . assert!-applyv)
-                                           (equalv . assert!-equalv)))
-                                     :test #'eq))
-                         arguments))))
+                   (cached-cons (cdr (assoc (first form)
+                                            (if polarity?
+                                                '((integerpv . assert!-integerpv)
+                                                  (realpv . assert!-realpv)
+                                                  (numberpv . assert!-numberpv)
+                                                  (memberv . assert!-memberv)
+                                                  (booleanpv . assert!-booleanpv)
+                                                  (=v . assert!-=v)
+                                                  (<v . assert!-<v)
+                                                  (<=v . assert!-<=v)
+                                                  (>v . assert!->v)
+                                                  (>=v . assert!->=v)
+                                                  (/=v . assert!-/=v)
+                                                  (funcallv . assert!-funcallv)
+                                                  (applyv . assert!-applyv)
+                                                  (==v . assert!-==v)
+                                                  (/==v . assert!-/==v)
+                                                  (equalv . assert!-equalv))
+                                                '((integerpv . assert!-notv-integerpv)
+                                                  (realpv . assert!-notv-realpv)
+                                                  (numberpv . assert!-notv-numberpv)
+                                                  (memberv . assert!-notv-memberv)
+                                                  (booleanpv . assert!-notv-booleanpv)
+                                                  (=v . assert!-/=v)
+                                                  (<v . assert!->=v)
+                                                  (<=v . assert!->v)
+                                                  (>v . assert!-<=v)
+                                                  (>=v . assert!-<v)
+                                                  (/=v . assert!-=v)
+                                                  (funcallv . assert!-notv-funcallv)
+                                                  (applyv . assert!-notv-applyv)
+                                                  (==v . assert!-/==v)
+                                                  (/==v . assert!-==v)
+                                                  (equalv . assert!-notv-equalv)))
+                                            :test #'eq))
+                                arguments)
+                   (cached-cons (cdr (assoc (first form)
+                                            (if polarity?
+                                                '((integerpv . assert!-notv-integerpv)
+                                                  (realpv . assert!-notv-realpv)
+                                                  (numberpv . assert!-notv-numberpv)
+                                                  (memberv . assert!-notv-memberv)
+                                                  (booleanpv . assert!-notv-booleanpv)
+                                                  (=v . assert!-/=v)
+                                                  (<v . assert!->=v)
+                                                  (<=v . assert!->v)
+                                                  (>v . assert!-<=v)
+                                                  (>=v . assert!-<v)
+                                                  (/=v . assert!-=v)
+                                                  (funcallv . assert!-notv-funcallv)
+                                                  (applyv . assert!-notv-applyv)
+                                                  (equalv . assert!-notv-equalv))
+                                                '((integerpv . assert!-integerpv)
+                                                  (realpv . assert!-realpv)
+                                                  (numberpv . assert!-numberpv)
+                                                  (memberv . assert!-memberv)
+                                                  (booleanpv . assert!-booleanpv)
+                                                  (=v . assert!-=v)
+                                                  (<v . assert!-<v)
+                                                  (<=v . assert!-<=v)
+                                                  (>v . assert!->v)
+                                                  (>=v . assert!->=v)
+                                                  (/=v . assert!-/=v)
+                                                  (funcallv . assert!-funcallv)
+                                                  (applyv . assert!-applyv)
+                                                  (equalv . assert!-equalv)))
+                                            :test #'eq))
+                                arguments))))
         (t (let ((argument (gensym "ARGUMENT-")))
              (values (list (list argument form))
                      (if polarity?
@@ -6848,7 +9277,7 @@ directly nested in a call to decide, are similarly transformed."
        (either (progn ,true t) (progn ,false nil)))))
 
 ;;; Lifted Generators
-;;; note: The following functions could be handled more efficiently as special
+;;; NOTE: The following functions could be handled more efficiently as special
 ;;;       cases.
 
 (defun a-booleanv (&optional (name nil name?))
@@ -6894,6 +9323,13 @@ The expression \(AN-INTEGER-BETWEENV LOW HIGH) is an abbreviation for:
   (let ((v (if name? (make-variable name) (make-variable))))
     (assert! (andv (integerpv v) (>=v v low) (<=v v high)))
     (value-of v)))
+
+(defmacro let-integers-betweenv (((min max) var-list) &rest body)
+  "Defines multiple logic variables with numerical values between min and max (in the same manner as with an-integer-betweenv).
+Duplicate variable names will be ignored."
+  `(let ,(loop for i in (remove-duplicates var-list)
+               collect (list i `(an-integer-betweenv ,min ,max)))
+     ,@body))
 
 (defun a-realv (&optional (name nil name?))
   "Returns a real variable."
@@ -6946,13 +9382,84 @@ VALUES can be either a vector or a list designator."
 
 ;;; Search Control
 
-(defun variables-in (x)
-  (typecase x
-    (cons (append (variables-in (car x)) (variables-in (cdr x))))
-    (variable (list x))
-    (otherwise nil)))
+(cl:defun get-variable-dependency-closure (variables &key (complete nil))
+  (declare (list variables))
+  (setf variables (remove-duplicates variables))
+  (let ((new-vars nil)
+        (deps nil))
+    ;; NOTE: This is a kludge to avoid `loop', which
+    ;; some compilers expand to MACROLETs
+    (do* ((curr-vars variables new-vars))
+         ;; When there are no variables to get dependencies of, leave
+         ((not curr-vars) variables)
+      ;; Get the dependencies of curr-vars
+      (setf deps (mappend (lambda (v)
+                            ;; Collect the dependencies
+                            (when (variable? v)
+                              (let ((bounded-var (bounded? v))
+                                    (v-deps (variable-dependencies v)))
+                                (if (and bounded-var (not complete))
+                                    (progn
+                                      ;; If v is bounded, only add bounded dependencies,
+                                      ;; to minimize infinite loops
+                                      (setf v-deps (remove-if-not #'bounded? v-deps))
+                                      ;; Return dependencies only if they cumulatively
+                                      ;; have fewer possibilities than the enumerated
+                                      ;; domain of `v'.
+                                      (unless (and (serapeum:sequencep (variable-enumerated-domain v))
+                                                   (< (length (variable-enumerated-domain v))
+                                                      (reduce #'* v-deps
+                                                              :key (serapeum:op
+                                                                     (let ((dom (variable-enumerated-domain _)))
+                                                                       (etypecase dom (list (length dom)) (t 1)))))))
+                                        v-deps))
+                                    ;; If asked for the complete closure or v is not
+                                    ;; known to be bounded, return all dependencies
+                                    v-deps))))
+                          curr-vars))
+      ;; Filter out dependencies that are already tracked
+      ;; NOTE: Kludged
+      (setf new-vars (set-difference deps variables))
+      ;; Sort new dependencies to force bounded variables first
+      (setf new-vars (sort new-vars (lambda (a b) (and (bounded? a) (not (bounded? b))))))
+      ;; Add each layer of dependencies to the start of the variable list
+      (setf variables (append new-vars variables))))
+  ;; Remove any undesired elements creeping in from mistakes in variable
+  ;; initialization
+  (setf variables (remove-if-not #'variable? (remove-duplicates variables)))
+  ;; Move any unbounded variables to the end of the forcing list
+  ;; in case they can be constrained by forcing the other variables.
+  ;; FIXME: This requires perfect type inference, otherwise we may
+  ;; force a value early which can't be fulfilled by the unbounded
+  ;; variables.
+  ;; (sort variables (lambda (a b) (and (not (bounded? b)) (bounded? a))))
+  )
 
-;;; note: SOLUTION and LINEAR-FORCE used to be here but was moved to be before
+(defun variables-in (x)
+  ;; Get initial variable list from `x'
+  (the list
+       (typecase x
+         (cons (append (variables-in (car x))
+                       (variables-in (cdr x))))
+         (string nil)
+         ;; (simple-vector (apply #'append (map 'list #'variables-in x)))
+         (sequence (apply #'append (map 'list #'variables-in x)))
+         (array (flet ((mappend-arr (arr f)
+                         (let (coll)
+                           (dotimes (idx (array-total-size arr))
+                             (appendf coll (funcall f (row-major-aref arr idx))))
+                           coll)))
+                  (mappend-arr x #'variables-in)))
+         (hash-table (let (coll)
+                       (maphash (lambda (k v)
+                                  (declare (ignore k))
+                                  (appendf coll (variables-in v)))
+                                x)
+                       coll))
+         (variable (list x))
+         (otherwise nil))))
+
+;;; NOTE: SOLUTION and LINEAR-FORCE used to be here but was moved to be before
 ;;;       KNOWN?-CONSTRAINT to avoid forward references to nondeterministic
 ;;;       functions.
 
@@ -6962,15 +9469,18 @@ value. Otherwise implements a single binary-branching step of a
 divide-and-conquer search algorithm. There are always two alternatives, the
 second of which is tried upon backtracking.
 
-If it is known to have a finite domain D then this domain is split into two
+If X is known to have a finite domain D then this domain is split into two
 halves and the value of X is nondeterministically restricted to be a member
 one of the halves. If X becomes bound by this restriction then its value is
 returned. Otherwise, X itself is returned.
 
 If X is not known to have a finite domain but is known to be real and to have
-both lower and upper bounds then nondeterministically either the lower or
-upper bound is restricted to the midpoint between the lower and upper bound.
-If X becomes bound by this restriction then its dereferenced value is
+both lower and upper bounds:
+If X could be an integer, the case where it is and isn't are both checked.
+If X is a noninteger, enumerations are nondeterministically generated and tried
+based on `*maximum-discretization-range*'. Then, nondeterministically either the
+lower or upper bound is restricted to the midpoint between the lower and upper
+bound. If X becomes bound by this restriction then its dereferenced value is
 returned. Otherwise, X itself is returned.
 
 An error is signalled if X is not known to be restricted to a finite domain
@@ -6995,39 +9505,89 @@ domain size is odd, the halves differ in size by at most one."
              (set-enumerated-domain!
               variable
               (either (subseq (variable-enumerated-domain variable) 0 n)
-                      (subseq (variable-enumerated-domain variable) n)))
+                (subseq (variable-enumerated-domain variable) n)))
              (run-noticers variable)))
           ((and (variable-real? variable)
                 (variable-lower-bound variable)
                 (variable-upper-bound variable))
            (if (variable-integer? variable)
+               ;; Variable is known to be an integer with a bounded domain
                (let ((midpoint (floor (+ (variable-lower-bound variable)
                                          (variable-upper-bound variable))
                                       2)))
+                 ;; Bisect the domain of the integer
                  (either (let ((old-bound (variable-upper-bound variable)))
                            (restrict-upper-bound! variable midpoint)
                            (if (= old-bound (variable-upper-bound variable))
                                (fail)))
-                         (let ((old-bound (variable-lower-bound variable)))
-                           (restrict-lower-bound! variable (1+ midpoint))
-                           (if (= old-bound (variable-lower-bound variable))
-                               (fail)))))
-               (let ((midpoint (/ (+ (variable-lower-bound variable)
-                                     (variable-upper-bound variable))
-                                  2)))
-                 (either (let ((old-bound (variable-upper-bound variable)))
-                           (restrict-upper-bound! variable midpoint)
-                           (if (= old-bound (variable-upper-bound variable))
-                               (fail)))
-                         (let ((old-bound (variable-lower-bound variable)))
-                           (restrict-lower-bound! variable midpoint)
-                           (if (= old-bound (variable-lower-bound variable))
-                               (fail)))))))
+                   (let ((old-bound (variable-lower-bound variable)))
+                     (restrict-lower-bound! variable (1+ midpoint))
+                     (if (= old-bound (variable-lower-bound variable))
+                         (fail)))))
+               ;; `variable' is not known to be an integer but is real and
+               ;; has a bounded domain
+               (let ((upper-bound (variable-upper-bound variable))
+                     (lower-bound (variable-lower-bound variable)))
+                 (let ((midpoint (/ (+ upper-bound lower-bound) 2)))
+                   ;; Check various heuristics before deciding to bifurcate
+                   (cond
+                     ;; When `variable' might be an integer, try restricting
+                     ;; it to an integer.
+                     ((and
+                       ;; If `variable' can't be an integer,
+                       ;; don't bother checking if it can be
+                       (variable-possibly-integer? variable)
+                       (numberp upper-bound)
+                       (numberp lower-bound)
+                       ;; There is at least one integer between
+                       ;; the bounds
+                       (/= (floor upper-bound) (floor lower-bound)))
+                      (either
+                        ;; Try making `variable' an integer
+                        (restrict-integer! variable)
+                        ;; Look at non-integer values of `variable'
+                        (restrict-noninteger! variable)))
+                     ;; No heuristics apply
+                     (t
+                      ;; When a noninteger with no enumerated domain, try
+                      ;; potential enumerations within the range before splitting
+                      (when (not (zerop (range-size variable)))
+                        (let* ((enumerations (when (and (numberp *maximum-discretization-range*)
+                                                        (> *maximum-discretization-range* 0))
+                                               (serapeum:range lower-bound upper-bound
+                                                               (/ (range-size variable)
+                                                                  *maximum-discretization-range*))))
+                               (enumerations (serapeum:~>
+                                              ;; Add midpoint and bounds to make sure they're not missing.
+                                              ;; Also convert to a list for compatibility with function
+                                              ;; signatures.
+                                              ;; NOTE: If enumerations is empty then this just checks the bounds
+                                              (concatenate 'list enumerations
+                                                           (list lower-bound midpoint upper-bound))
+                                              ;; Remove duplicate values and sort
+                                              (remove-duplicates :test #'=)
+                                              (cl:sort #'<))))
+                          (either
+                            (restrict-value! variable
+                                             (a-member-of enumerations))
+                            ;; If none of the enumerations work, restrict to be none of them
+                            (restrict-enumerated-antidomain! variable enumerations))))
+                      ;; Bifurfacte the domain unless `variable' is `bound?'
+                      (unless (bound? variable)
+                        (either
+                          (let ((old-bound (variable-upper-bound variable)))
+                            (restrict-upper-bound! variable midpoint)
+                            (if (= old-bound (variable-upper-bound variable))
+                                (fail)))
+                          (let ((old-bound (variable-lower-bound variable)))
+                            (restrict-lower-bound! variable midpoint)
+                            (if (= old-bound (variable-lower-bound variable))
+                                (fail)))))))))))
           (t (error "It is only possible to divide and conquer force a~%~
                   variable that has a countable domain or a finite range")))))
   (value-of variable))
 
-;;; note: STATIC-ORDERING used to be here but was moved to be before
+;;; NOTE: STATIC-ORDERING used to be here but was moved to be before
 ;;;       KNOWN?-CONSTRAINT to avoid a forward reference to a nondeterministic
 ;;;       function.
 
@@ -7046,17 +9606,26 @@ product of the domain sizes of its CAR and CDR.
 
 Other types of unbound variables have domain size NIL, whereas non-variables
 have domain size of 1."
+  (declare (optimize (speed 3) (space 3)))
   (let ((x (value-of x)))
     (typecase x
       (cons (infinity-* (domain-size (car x)) (domain-size (cdr x))))
+      (sequence
+       (if (emptyp x) 1
+           (reduce #'infinity-* (map 'list (op (or (domain-size _1) 1)) x))))
       (variable
-       (cond ((not (eq (variable-enumerated-domain x) t))
-              (length (variable-enumerated-domain x)))
-             ((and (variable-lower-bound x)
-                   (variable-upper-bound x)
-                   (variable-integer? x))
-              (1+ (- (variable-upper-bound x) (variable-lower-bound x))))
-             (t nil)))
+       (let ((enumerated-domain (variable-enumerated-domain x))
+             (upper-bound (variable-upper-bound x))
+             (lower-bound (variable-lower-bound x)))
+         (cond ((not (eq enumerated-domain t))
+                (length enumerated-domain))
+               ((and upper-bound lower-bound (variable-integer? x))
+                (1+ (floor
+                     (serapeum:nest
+                      (serapeum:with-subtype-dispatch number (fixnum ratio single-float double-float) upper-bound)
+                      (serapeum:with-subtype-dispatch number (fixnum ratio single-float double-float) lower-bound)
+                      (- upper-bound lower-bound)))))
+               (t nil))))
       (otherwise 1))))
 
 (defun range-size (x)
@@ -7075,32 +9644,41 @@ Other types of objects and variables have range size NIL."
     (typecase x
       (integer 0)
       (real 0.0)
-      (variable (and (variable-real? x)
-                     (variable-lower-bound x)
-                     (variable-upper-bound x)
-                     (- (variable-upper-bound x) (variable-lower-bound x))))
+      (variable
+       (when (variable-real? x)
+         (let ((upper-bound (variable-upper-bound x))
+               (lower-bound (variable-lower-bound x)))
+           (when (and upper-bound lower-bound)
+             (serapeum:nest
+              (serapeum:with-subtype-dispatch real (fixnum ratio single-float double-float) upper-bound)
+              (serapeum:with-subtype-dispatch real (fixnum ratio single-float double-float) lower-bound)
+              (- upper-bound lower-bound))))))
       (otherwise nil))))
 
 (defun corrupted? (variable)
+  (declare
+   (optimize (speed 3) (space 3))
+   (variable variable))
   (let* ((lower-bound (variable-lower-bound variable))
          (upper-bound (variable-upper-bound variable)))
     (and lower-bound
          upper-bound
          (/= lower-bound upper-bound)
          (let ((midpoint (/ (+ lower-bound upper-bound) 2)))
-           (or (= midpoint lower-bound) (= midpoint upper-bound))))))
+           (or (roughly-= midpoint lower-bound)
+               (roughly-= midpoint upper-bound))))))
 
 (defun find-best (cost order list)
   (let ((best nil)
         (best-cost nil))
     (dolist (x list)
       (let ((x (value-of x)))
-        (if (and (variable? x) (not (corrupted? x)))
-            (let ((cost (funcall cost x)))
-              (when (and (not (null cost))
-                         (or (null best-cost) (funcall order cost best-cost)))
-                (setf best x)
-                (setf best-cost cost))))))
+        (when (and (variable? x) (not (corrupted? x)))
+          (let ((cost (funcall cost x)))
+            (when (and (not (null cost))
+                       (or (null best-cost) (funcall order cost best-cost)))
+              (setf best x)
+              (setf best-cost cost))))))
     best))
 
 (defun reorder-internal
@@ -7141,12 +9719,13 @@ Screamer currently provides two convenient force-functions, namely
 #'linear-force and #'divide-and-conquer-force though future implementations
 may provide additional ones. \(The defined Screamer protocol does not provide
 sufficient hooks for the user to define her own force functions.)"
-  ;; note: This closure will heap cons.
+  ;; NOTE: This closure will heap cons.
   (let ((cost-function (value-of cost-function))
         (terminate? (value-of terminate?))
         (order (value-of order))
         (force-function (value-of force-function)))
     #'(lambda (variables)
+        (setf variables (get-variable-dependency-closure variables))
         (reorder-internal
          variables cost-function terminate? order force-function))))
 
@@ -7189,8 +9768,9 @@ nikodemus@random-state.net."
         ,objective)
        (for-effects
          (let ((value ,form1))
-           (global (setf ,bound (variable-upper-bound ,objective))
-                   (setf ,best value))))
+           (global
+             (setf ,bound (variable-upper-bound ,objective))
+             (setf ,best value))))
        (if ,bound (list ,best ,bound) ,(if form2? form2 '(fail))))))
 
 (defun template-internal (template variables)
@@ -7230,4 +9810,163 @@ This is useful for creating patterns to be unified with other structures."
 (eval-when (:compile-toplevel :load-toplevel :execute)
   (pushnew :screamer *features* :test #'eq))
 
-;;; Tam V'Nishlam Shevah L'El Borei Olam
+;;; TODO: Fix the below examples:
+
+;; NOTE: Seems to have something to do with integer bounds not propagating
+;; properly when one of the values wasn't initially known to be an integer?
+;; NOTE: This occurs because the sum of the first 4 elements of b is an
+;; integer without a finite range. We don't track which atoms a variable
+;; is dependent on and what its relationship is to them, so we aren't able
+;; to recognize that (+ (+ 1 2 a 4) a) is the same as (+ 1 2 4 (* 2 a))
+;; NOTE: How to resolve this? Figure out how to track atoms and use that
+;; somehow? Do a compilation pass of the variable graph in `solution'
+;; before trying to actually solve it?
+;; NOTE: Using flow-cl here would be pretty useful... Organize the
+;; current state as a standalone library and publish it?
+;; NOTE: I've mitigated this by merging equivalent values in the
+;; arglist of +v, but replacing the second ?a with ?c still causes
+;; this issue
+;; NOTE: I think we're forced to change the integer-bounds specification
+;; framework entirely and implement a compilation pass in `solution' which
+;; identifies unbound but related terms in a tree and merges them into a new
+;; set of potential values
+;; Example:
+(serapeum:comment
+  (all-values
+    (let* ((b (template '(1 2 ?a 4 ?a)))
+           (c (applyv #'+v b)))
+      (print b)
+      (print c)
+      (assert! (integerpv (third b)))
+      (assert! (=v (an-integer-betweenv 1 3) c))
+      (assert! (integerpv c))
+      (print b)
+      (print c)
+      (solution (list b c) (static-ordering #'linear-force)))))
+
+;;; FIXME: There are memory faults somewhere in the screamer code
+;;; If you use a `solution' form to wrap conses at the terminal position,
+;;; then they get collected properly. However, if you just return
+;;; them directly, components of them end up getting replaced.
+;;;
+;;; Replacing the `*last-value-cons*' code with a simple append fails
+;;; to fix the issue in `all-values', while wrapping the body in `global'
+;;; seems to at least succeed without weird replacement values, so this
+;;; may be a bug in the CPS code for mutation, mutating a component of
+;;; the collected final results when it shouldn't.
+;;;
+;;; NOTE: Confirmed that using `copy-list' at the end of an `all-values'
+;;; form fixes the issue.
+;;; NOTE: Mitigated for now by using `copy-tree' for any `consp' results
+;;; in aggregation forms.
+;;;
+;;; FIXME: There is a bug somewhere in the assert-not code which causes
+;;; failures even though a variable has valid values in its enumerated
+;;; domain.
+;;; NOTE: Presumably this would go away automatically once we've replaced
+;;; noticers with types?
+;;; Example:
+(serapeum:comment
+  (all-values
+    (let* ((b (template '(1 2 ?a ?a 4)))
+           (c (applyv #'+v b)))
+      (assert! (integerpv (third b)))
+      (assert! (<=v 1 c 3))
+      (assert! (integerpv c))
+      (print c)
+      ;; This unilaterally fails
+      (assert! (not (=v c 2)))
+      (print c)
+      (solution (list c b) (static-ordering #'linear-force)))))
+;;; FIXME: Some macroexpansion cases seem to be failing since the
+;;; CPS code can't handle cases that the walker can. Not sure if the
+;;; problem is the disparity itself or an issue in the walker that
+;;; keeps it from properly processing these forms
+;;; Example:
+(serapeum:comment
+  (all-values
+    (local
+      (let* ((b (an-integer-between 1 2)) c)
+        (iterate toplevel (for i from 1 to 2)
+          (setf c (screamer::pure-values (b) b))
+          (iterate (for j from 1 to 2)
+            (in toplevel
+                (collect (* (screamer::pure-one-value (i j)
+                              (min i j))
+                            c)))))))))
+
+;; FIXME: If collector forms like ALL-VALUES use a gensym for `value',
+;; some forms get the actual value put in the let binding-variable
+;; slot, rather than a gensym.
+;; Not sure what is making this error, though it seems to precede the
+;; introduction of this gensym (which was itself done to fix memory
+;; fault behaviors resulting from the output not being copied when it
+;; was a list)
+;; NOTE: So far I've only seen this specifically when a numeric
+;; literal is placed in the final position
+;; NOTE: Mitigated for now by using a bare unexported symbol instead
+;; of a gensym, since in practice it's extremely unlikely to be clobbered
+;; unless people either code in the `:screamer' package or intentionally
+;; try to clobber it.
+;; Example:
+(serapeum:comment
+  "failing case"
+  (all-values (print 'hi) (either 2 3) 4)
+  "similar succeeding case"
+  (let ((real-value 5)) (all-values (print 'hi) (either 2 3) real-value)))
+
+;;; TODO: Seeing some strange behavior around iteration and
+;;; mutation, not yet sure what the dividing line is between
+;;; working and incorrect
+(serapeum:comment
+  "returns NIL even though the (print coll) works fine"
+  (let ((coll nil))
+    (all-values
+      (let ((coll nil))
+        (local
+          (iter (for i below 4)
+            (for x = (an-integer-between 1 5))
+            (when coll (assert! (necessarily? (> x (a-member-of coll)))))
+            (push x coll)))
+        (print coll))))
+  "returning wrong values"
+  (let ((coll nil))
+    (all-values
+      (let ((coll (local
+                    (iter (for i below 2)
+                      (for x = (an-integer-between 1 3))
+                      (when coll (assert! (necessarily? (> x (a-member-of coll)))))
+                      (collect x)))))
+        coll)))
+  "returning wrong values"
+  (all-values
+    (let ((coll (local
+                  (iter (for i below 2)
+                    (for prev initially 0 then i)
+                    (for x = (an-integer-between 1 3))
+                    (assert! (> x i))
+                    (collect x)))))
+      (assert! (all-different coll))
+      coll))
+  "Note: The above may just be failing due to bad code, the below works fine"
+  (all-values
+    (local
+      (let ((coll (iter
+                    (for i below 10)
+                    (for prev initially 1 then x)
+                    (for started initially nil then t)
+                    (for x = (an-integer-between prev 11))
+                    (when started (assert! (> x prev)))
+                    (collect x))))
+        (assert! (all-different coll))
+        coll)))
+  "The below seems pretty clearly wrong when (assert! (> x prev)) is removed though..."
+  (let ((result-count 5))
+    (all-values
+      (local
+        (iter
+          (for i below (1- result-count))
+          (for prev initially 0 then x)
+          (for x = (an-integer-between (1+ prev) (min result-count (+ 2 prev))))
+          (assert! (> x prev))
+          (collect x))))))

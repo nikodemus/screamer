@@ -1,0 +1,136 @@
+#+title: Changelog
+
+*
+* screamer/core 5.2.2
+- Bugfix: ~domain-size~ no longer potentially calculates
+  incorrect sizes for integer variables with non-integer
+  lower and upper bounds.
+- Bugfix: ~=v~ in ~assert!~ does not incorrectly reject
+  certain cases of cross-numeric-type comparisons
+- Bugfix: Some performance optimizations were incorrectly
+  removed from ~+v~. These have been restored.
+- Enhancement: ~domain-size~ now works for arbitrary
+  sequences which potentially contain variables, not just
+  lists.
+- UX: ~*numeric-bounds-collapse-threshold*~ now defaults
+  to 0. The variable is still available for users to set
+  up resilience to floating-point arithmetic variations.
+* screamer/prob
+- Add gensyms in ~all-values-prob~ where before we were
+  inserting symbols directly.
+- Resolve some compiler warnings in ~all-values-prob~.
+* Maintenance changes
+- Move ~screamer/prob~ out of default ~screamer~ system,
+  restoring the original scope of the default ~screamer~
+  experience.
+- Add contribution policy to README to avoid future instability
+  and better set expectations for contributors.
+* screamer/parallel 0.0.1
+Break out parallelism constructs into their own separate system.
+* screamer/core v5.2.1
+We are trying out not tracking overall version numbers unless a
+major or cross-module change was made. Instead changes to modules
+will each be tracked separately in this changelog. Feel free to
+provide feedback on this approach while we try it out!
+
+Changes in this version:
+- Enhancement: When using ~divide-and-conquer-force~ to solve for
+  a ~real~ variable which is not known to have a finite domain, we
+  now attempt to enumerate potential values.
+  - The previous behavior was to either search infinitely or fill
+    up the stack and crash the underlying Lisp implementation. This
+    occurred even if only a finite number of solutions was requested.
+  - This value enumeration includes all integers in the initial range,
+    and up to ~*maximum-discretization-range*~ + X additional values
+    for every range considered by ~divide-and-conquer-force~.
+- Minor incompatible change: Some invalid assumptions in the logic
+  for variable arithmetic have been removed. This may cause
+  infinite search in code which previously (incorrectly) resolved
+  to specific values. Thanks to @PHRaposo for [[https://github.com/swapneils/screamer/issues/10][the report]].
+- Bugfix: Missing ~local~ declarations have been added to some
+  restrict-domain functions, preventing restrictions from one
+  nondeterministc path affecting the following pathways. Thanks
+  to @PHRaposo for [[https://github.com/swapneils/screamer/issues/10][the report]].
+- Bugfix: When ~restrict-bounds!~ constrains the range/domain of a
+  variable to 0/1, the enumerated domain is updated along with the
+  variable value.
+* 5.2 (screamer/core v5.2)
+Reverted incompatible change to ~ITH-VALUE~, create ~KTH-VALUE~ and deprecate
+~ITH-VALUE~
+* 5.1.3 (screamer/core v5.1.1, highlights from screamer/experimental)
+Names of sub-systems have been modified to use the ~/<subsection>~
+format, per Common Lisp convention.
+** screamer/core
+- (Untested) Experimental support for ~macrolet~ and ~symbol-macrolet~ forms!
+  - This has been tracked as an action item since Screamer 3,
+  - Note that (within ~local~ declarations) basic ~trivia~ and ~iterate~ forms
+    have been confirmed to work correctly in nondeterministic contexts after
+    this change.
+  - LOOP may still not work correctly depending on your implementation, however;
+    on SBCL at least this appears to be a separate issue from macrolets.
+- (Untested) Portable support for deterministic usage of ~handler-bind~,
+  ~handler-case~, ~restart-case~, and ~ignore-errors~ within Screamer forms.
+  - The creation of choice-points or calling of nondeterministic functions
+    within these forms is still not supported!
+- Changes to how Screamer works internally to support other extensions
+  - ~*nondeterministic-context*~ is now a hash-table when non-NIL, and contains
+    some information about the current nondeterministic context. This information
+    should not be modified outside of Screamer, but can be read by both users
+    and Screamer-internal functionality.
+  - Screamer now uses the ~screamer::escape~ and ~screamer::%escape~ symbols
+    for internal control flow.
+- Changes to some examples in ~doc~
+- Fixes for some previously-undiscovered issues in screamer-core leading
+  to mutation-mangling of values, potentially including the result lists
+  of accumulation forms.
+- ~solution~ now forces all variables which are essential to knowing the value
+  of the current one, which should hopefully reduce the cases where
+  - If a variable is known to have finite solutions, we only force dependencies
+    which are also bounded, which should prevent this feature from /adding/ any
+    infinite searches.
+- Some lifted inference functions reorganize their inputs before generating
+  a variable, reducing cases where variables can't be bounded
+- Multiple Screamer forms (including ~solution~) have been extended to support
+  nondeterminism inside vectors/arrays/hash-tables, rather than just within lists.
+- The ~==~ and ~/==~ forms introduced in Screamer 5.0 were moved to screamer/experimental
+  until we can better investigate their impact on backward-compatibility for cases
+  of ~use-package~ with other packages using these common symbols.
+- Refactors, including new type declarations in internal functions/lambdas for performance
+** Some highlights from screamer/experimental
+- Memoization via ~pure-values~/~pure-one-value~. The same memoization cache is used
+  until the program exits nondeterministic context, allowing for significant efficiency
+  improvements, especially with nondeterministic iteration / recursion constructs.
+- Parallelism support based on ~lparallel~
+  - The core parallelism form is ~p-a-member-of~, on top of which other forms like
+    ~p-either~ are built.
+- (Unstable) ~call/cc~ support, exposing Screamer's internal continuation-passing system
+  to be used as continuations are in other languages.
+* 5.1.2 (screamer-prob v0.0.3)
+- Moved ~sample-optimizing~ to screamer-experimental until the semantics of optimizing the
+  selected nondeterministic path can be worked out further.
+* 5.1.1 (screamer-prob v0.0.2)
+- Minor incompatible changes to ~sample~ function signature
+- Added ~sample-once~ as a means of sampling without any impact to backtracking
+* 5.1.0 (screamer-core v5.1.0)
+- +Incompatible API change to ~ith-value~, enclosing the configuration at the+
+  +beginning of the form. This allows you to run multiple forms within the body of these+
+  +constructs, and permits extending the construct with more configurations later on.+
+  - This incompatibility was resolved by 5.1.4
+- Adding multiple symbols to the API, most notably ~n-values~
+* 5.0.0
+Extension of the library to support probabilistic programming, as well as
+some more utility functions.
+
+Fixes for some scenarios that previously led to incorrect results or infinite
+searches.
+
+Some new symbols added to the API (for instance, ~with-trail~).
+
+Significant refactoring and some memory-oriented optimizations.
+* 4.0.0
+Publicly maintained version of Screamer under MIT license. Kudos to @nikodemus
+for his efforts in maintaining and documenting the library.
+
+See the ~4_0~ files in ~/docs~ for more info about this version.
+* 3.20
+Last version of the original Screamer
